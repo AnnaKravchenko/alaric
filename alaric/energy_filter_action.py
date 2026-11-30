@@ -25,6 +25,13 @@ for _path in (str(_ALARIC), str(_ROOT), str(_ATTRACT_UTIL), str(_ATTRACT)):
 from energy_filter import _validate_minimum, _validate_steps  # noqa: E402
 from nprocs import default_nprocs  # noqa: E402
 
+# Poses scored per minfor batch. Purely a throughput/memory knob: minfor decides each
+# pose independently, and the cascade decisions are made between minfor invocations,
+# so the accepted set and the report never depend on it. 2**20 poses was 7-12x faster
+# than minfor's 8192 default on CPU jax (1.1M frag7/AA poses), for a minfor peak of about
+# 2.3 GB (grid filter pass) instead of 0.9 GB.
+DEFAULT_MINFOR_BATCH_SIZE = 1_048_576
+
 
 def _prepare_minfor_inputs(pose_dir, protein_pdb, sequence, exclude, work, *, pose_range=None, pose_indices=None):
     """Prepare the same receptor, library and pose arrays consumed by score.sh.
@@ -90,12 +97,13 @@ def _cascade_minfor(nposes, steps, minimum, invoke):
     return (np.sort(np.concatenate(kept)) if kept else np.empty(0, dtype=np.uint64)), stats
 
 
-def _validate_settings(threshold, epsilon, cascade, min_cascade, exclude, nprocs, chunk_poses):
+def _validate_settings(threshold, epsilon, cascade, min_cascade, exclude, nprocs, chunk_poses,
+                       minfor_batch_size=DEFAULT_MINFOR_BATCH_SIZE):
     """Validate the action parameters shared by whole-action and chunked runs."""
     if epsilon != 15.0:
         raise ValueError("energy-filter requires epsilon: 15")
-    if nprocs <= 0 or chunk_poses <= 0:
-        raise ValueError("nprocs and chunk_poses must be positive")
+    if nprocs <= 0 or chunk_poses <= 0 or minfor_batch_size <= 0:
+        raise ValueError("nprocs, chunk_poses and minfor_batch_size must be positive")
     threshold = float(threshold)
     if not math.isfinite(threshold):
         raise ValueError("energy threshold must be finite")
@@ -113,10 +121,11 @@ class _MinforInvoker:
     """
 
     def __init__(self, work: Path, nposes: int, *, protein_range: str, epsilon: float,
-                 threshold: float, chunk_poses: int, prefix: str = "filter"):
+                 threshold: float, batch_size: int = DEFAULT_MINFOR_BATCH_SIZE,
+                 prefix: str = "filter"):
         self.work, self.nposes = work, nposes
         self.protein_range, self.epsilon, self.threshold = protein_range, epsilon, threshold
-        self.chunk_poses, self.prefix = chunk_poses, prefix
+        self.batch_size, self.prefix = batch_size, prefix
         self.grid_cache: dict[tuple, Path] = {}
         self.count = 0
 
@@ -142,7 +151,7 @@ class _MinforInvoker:
             "--epsilon", str(self.epsilon), "--energy-threshold", str(self.threshold),
             "--energy-tolerance", str(0.0 if step is None else step["max_error"]),
             "--output-white", str(white_path), "--output-grey", str(grey_path),
-            "--filter-report", str(report_path), "--score-batch-size", str(self.chunk_poses),
+            "--filter-report", str(report_path), "--score-batch-size", str(self.batch_size),
         ]
         if indices is not None:
             indices_path = prefix.with_suffix(".input.npy")
@@ -224,13 +233,14 @@ def run_energy_filter(
     output_dir: str | Path,
     nprocs: int | None = None,
     chunk_poses: int = 10_000,
+    minfor_batch_size: int = DEFAULT_MINFOR_BATCH_SIZE,
 ) -> dict[str, Any]:
     """Run compiled minfor filters and retain passing poses in original order."""
     if nprocs is None:
         nprocs = default_nprocs()
     pose_dir, protein_pdb, output_dir = Path(pose_dir), Path(protein_pdb), Path(output_dir)
     threshold, steps, minimum, exclude = _validate_settings(
-        threshold, epsilon, cascade, min_cascade, exclude, nprocs, chunk_poses
+        threshold, epsilon, cascade, min_cascade, exclude, nprocs, chunk_poses, minfor_batch_size
     )
     output_dir.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="energy-filter-") as temporary:
@@ -240,7 +250,7 @@ def run_energy_filter(
         nposes = len(poses)
         del poses
         invoke = _MinforInvoker(work, nposes, protein_range=protein_range, epsilon=epsilon,
-                                threshold=threshold, chunk_poses=chunk_poses)
+                                threshold=threshold, batch_size=minfor_batch_size)
         kept_ids, stats = _cascade_minfor(nposes, steps, minimum, invoke)
         return _publish(pose_dir, protein_pdb, output_dir, kept_ids, stats, work,
                         epsilon=epsilon, threshold=threshold, fragment=fragment,
@@ -262,7 +272,10 @@ def add_filter_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
     parser.add_argument("--pdb-exclude", action="extend", nargs="+", default=[])
     # Non-load-bearing (selection workers only); unspecified follows default_nprocs().
     parser.add_argument("--nprocs", type=int, default=default_nprocs())
+    # Non-load-bearing: rows per selection chunk when the kept poses are written out.
     parser.add_argument("--chunk-poses", type=int, default=10_000)
+    # Non-load-bearing: poses per minfor scoring batch (see DEFAULT_MINFOR_BATCH_SIZE).
+    parser.add_argument("--minfor-batch-size", type=int, default=DEFAULT_MINFOR_BATCH_SIZE)
     return parser
 
 
@@ -290,6 +303,7 @@ def main(argv: list[str] | None = None) -> int:
             output_dir=args.output,
             nprocs=args.nprocs,
             chunk_poses=args.chunk_poses,
+            minfor_batch_size=args.minfor_batch_size,
         )
     except Exception as exc:
         print(f"energy-filter failed: {type(exc).__name__}: {exc}", file=sys.stderr)

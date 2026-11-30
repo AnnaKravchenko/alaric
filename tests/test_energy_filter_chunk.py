@@ -291,3 +291,27 @@ def test_chunk_rejects_and_recomputes_old_record_schema(tmp_path, fake_minfor):
         efc.run_assemble(_args(tmp_path, "assemble", 60, 1, output=tmp_path / "out"))
     updated = efc.run_chunk(args)
     assert updated["schema"] == efc.RECORD_SCHEMA == 2
+
+
+def test_minfor_batch_size_is_a_separate_default_and_reaches_minfor(tmp_path, monkeypatch):
+    """The minfor batch is its own knob; --chunk-poses only sizes the selection chunks."""
+    assert efa.DEFAULT_MINFOR_BATCH_SIZE == 1_048_576
+    args = efa.build_parser().parse_args(
+        ["--pose-dir", "p", "--protein", "q", "--sequence", "AA", "--fragment", "7",
+         "--protein-range", "range-2", "--threshold", "1", "--epsilon", "15",
+         "--cascade", "[]", "--min-cascade", "1", "--output", "o", "--chunk-poses", "999"])
+    assert args.minfor_batch_size == 1_048_576 and args.chunk_poses == 999
+
+    commands = []
+    monkeypatch.setattr(efa.subprocess, "run", lambda command, **kw: commands.append(command))
+    monkeypatch.setattr(efa.np, "load", lambda *a, **kw: np.empty(0, dtype=np.uint64))
+    for kwargs, expected in (({}, "1048576"), ({"batch_size": 77}, "77")):
+        commands.clear()
+        invoker = efa._MinforInvoker(tmp_path, 5, protein_range="range-2", epsilon=15.0,
+                                     threshold=0.0, **kwargs)
+        try:
+            invoker(None, None)
+        except Exception:
+            pass  # the stubbed minfor writes nothing; only the command line matters here
+        command = commands[0]
+        assert command[command.index("--score-batch-size") + 1] == expected

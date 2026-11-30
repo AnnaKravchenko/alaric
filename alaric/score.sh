@@ -20,6 +20,10 @@ set -euo pipefail
 #                    parsed with parse_pdb.py and reduced to ATTRACT beads
 #   NB_KERNEL        'compiled' or 'jax'
 #   OUTPUT_NPY       output energies .npy (default: energies.npy)
+#
+# Environment:
+#   SCORE_BATCH_SIZE  poses per minfor scoring batch (default: 1048576). A throughput/
+#                     memory knob only; the scores are bit-identical for any value.
 
 exclude_pdbs=()
 usage() {
@@ -64,7 +68,7 @@ case $# in
     ;;
 esac
 
-SCORE_BATCH_SIZE="${SCORE_BATCH_SIZE:-}"
+SCORE_BATCH_SIZE="${SCORE_BATCH_SIZE:-1048576}"
 XLA_PYTHON_CLIENT_PREALLOCATE="${XLA_PYTHON_CLIENT_PREALLOCATE:-false}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

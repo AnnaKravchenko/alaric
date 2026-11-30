@@ -41,7 +41,7 @@ def _settings(args, threshold, steps, minimum, exclude) -> dict:
 def _validated(args):
     threshold, steps, minimum, exclude = efa._validate_settings(
         args.threshold, args.epsilon, json.loads(args.cascade), args.min_cascade,
-        args.pdb_exclude, args.nprocs, args.chunk_poses,
+        args.pdb_exclude, args.nprocs, args.chunk_poses, args.minfor_batch_size,
     )
     if args.nchunks <= 0:
         raise ValueError("nchunks must be positive")
@@ -97,7 +97,7 @@ def run_chunk(args) -> dict:
             del prepared
         invoke = (efa._MinforInvoker(work, count, protein_range=args.protein_range,
                                      epsilon=float(args.epsilon), threshold=threshold,
-                                     chunk_poses=args.chunk_poses) if count else None)
+                                     batch_size=args.minfor_batch_size) if count else None)
         kept, stats = efa._cascade_minfor(count, steps, minimum, invoke)
         _save(partial, "kept.npy", kept + offset)
         record.update(stats=stats, minfor_invocations=invoke.count if count else 0)

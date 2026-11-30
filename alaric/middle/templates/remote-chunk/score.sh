@@ -14,7 +14,7 @@ PY
 )
 read FIRST LAST < <(chunk_range "$TOTAL" "$IDX" "$NCHUNKS")
 # Non-load-bearing tuning knobs (uncomment to override; they never change the result):
-#   export SCORE_BATCH_SIZE=100000
+#   export SCORE_BATCH_SIZE=100000   # poses per minfor batch (default 1048576, set in score.sh)
 CHUNK_DIR={{ score_chunks_path }}/chunk-${IDX}
 rm -rf "$CHUNK_DIR"
 mkdir -p "$CHUNK_DIR"
