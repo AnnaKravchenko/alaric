@@ -21,7 +21,8 @@ import numpy as np
 
 import energy_filter_action as efa
 
-RECORD_SCHEMA = 2
+# 3: kept ids come from the lower-bound survivors; records carry the prefilter counts.
+RECORD_SCHEMA = 3
 
 
 def chunk_range(total: int, index: int, nchunks: int) -> tuple[int, int]:
@@ -65,7 +66,6 @@ def run_chunk(args) -> dict:
     total = _total_poses(args.pose_dir)
     first, last = chunk_range(total, args.chunk_index, args.nchunks)
     count = max(0, last - first + 1)
-    offset = np.uint64(first - 1)
     final = args.chunks_dir / f"chunk-{args.chunk_index}"
     partial = args.chunks_dir / f"chunk-{args.chunk_index}.partial"
     record = {
@@ -88,19 +88,23 @@ def run_chunk(args) -> dict:
     partial.mkdir(parents=True)
     with tempfile.TemporaryDirectory(prefix="energy-filter-chunk-") as temporary:
         work = Path(temporary)
+        survivors, bound = np.empty(0, dtype=np.uint64), None
         if count:
-            efa._prepare_minfor_inputs(args.pose_dir, args.protein, args.sequence, exclude, work,
-                                       pose_range=(first, last))
-            prepared = np.load(work / "poses.rotvec.npy", mmap_mode="r", allow_pickle=False)
-            if len(prepared) != count:
-                raise ValueError(f"converted {len(prepared)} poses for range {first}-{last}")
-            del prepared
-        invoke = (efa._MinforInvoker(work, count, protein_range=args.protein_range,
+            survivors, bound = efa._prepare_survivors(args.pose_dir, args.protein, args.sequence, exclude,
+                                                      work, threshold, nprocs=args.nprocs,
+                                                      pose_range=(first, last))
+            if len(survivors):
+                prepared = np.load(work / "poses.rotvec.npy", mmap_mode="r", allow_pickle=False)
+                if len(prepared) != len(survivors):
+                    raise ValueError(f"converted {len(prepared)} of {len(survivors)} surviving poses")
+                del prepared
+        nsurvivors = len(survivors)
+        invoke = (efa._MinforInvoker(work, nsurvivors, protein_range=args.protein_range,
                                      epsilon=float(args.epsilon), threshold=threshold,
-                                     batch_size=args.minfor_batch_size) if count else None)
-        kept, stats = efa._cascade_minfor(count, steps, minimum, invoke)
-        _save(partial, "kept.npy", kept + offset)
-        record.update(stats=stats, minfor_invocations=invoke.count if count else 0)
+                                     batch_size=args.minfor_batch_size) if nsurvivors else None)
+        kept, stats = efa._cascade_minfor(nsurvivors, steps, minimum, invoke)
+        _save(partial, "kept.npy", survivors[kept.astype(np.intp)])
+        record.update(stats=stats, lower_bound=bound, minfor_invocations=invoke.count if nsurvivors else 0)
     (partial / "record.json").write_text(json.dumps(record, sort_keys=True, indent=2) + "\n")
     shutil.rmtree(final, ignore_errors=True)
     partial.rename(final)
@@ -148,6 +152,18 @@ def _load_records(args, settings, total) -> list[_ChunkRecord]:
     return records
 
 
+def _assemble_bounds(bounds: list, total: int) -> dict:
+    """Sum the per-chunk lower-bound prefilter counts (empty chunks have none)."""
+    present = [b for b in bounds if b is not None]
+    combined = {key: present[0][key] for key in ("method", "version", "cell_divisor", "subboxes", "margin")} \
+        if present else {}
+    for key in ("input_count", "survivor_count", "lookups", "grids", "grid_cells"):
+        combined[key] = sum(int(b[key]) for b in present)
+    if combined["input_count"] != total:
+        raise ValueError(f"lower-bound chunks cover {combined['input_count']} of {total} poses")
+    return combined
+
+
 def run_assemble(args) -> dict:
     threshold, steps, minimum, exclude = _validated(args)
     total = _total_poses(args.pose_dir)
@@ -165,6 +181,7 @@ def run_assemble(args) -> dict:
     exits = [{"chunk_index": r.record["chunk_index"], **r.record["stats"]["cascade_exit"]}
              for r in records if r.record["stats"]["cascade_exit"] is not None]
     stats["cascade_exit"] = {"chunks": exits} if exits else None
+    stats["lower_bound"] = _assemble_bounds([r.record.get("lower_bound") for r in records], total)
     invocations = sum(r.record["minfor_invocations"] for r in records)
     print(f"Energy filter: assembled {args.nchunks} chunks", file=sys.stderr)
     output_dir = Path(args.output)

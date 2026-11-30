@@ -45,8 +45,11 @@ def parameter_record(action: ResolvedAction, dep_sigils: dict[str, str]) -> dict
         # library generation. Its output therefore differs from pre-restoration caches.
         params["score_runtime_version"] = 1
     if action.action == "energy-filter":
-        # The compiled minfor cascade replaces the former NumPy scoring runtime.
-        params["energy_filter_runtime_version"] = 1
+        # 1: the compiled minfor cascade replaces the former NumPy scoring runtime.
+        # 2: a rigorous lower-bound prefilter runs before the cascade. It only drops poses
+        #    above the threshold, but the statistics (and, where a grid step's error once
+        #    exceeded its max_error, the accepted set) differ from version 1.
+        params["energy_filter_runtime_version"] = 2
     if (
         action.action == "identity"
         and "input1" in dep_sigils

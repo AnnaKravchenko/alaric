@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Drive compiled minfor filter passes and publish a filtered pose pool."""
+"""Filter a pose pool by energy and publish the passing poses.
+
+A rigorous lower-bound prefilter (lower_bound.py) first drops every pose whose energy
+bound exceeds the threshold; the survivors go through the compiled minfor cascade.
+"""
 from __future__ import annotations
 
 import argparse
@@ -33,28 +37,60 @@ from nprocs import default_nprocs  # noqa: E402
 DEFAULT_MINFOR_BATCH_SIZE = 1_048_576
 
 
-def _prepare_minfor_inputs(pose_dir, protein_pdb, sequence, exclude, work, *, pose_range=None, pose_indices=None):
-    """Prepare the same receptor, library and pose arrays consumed by score.sh.
-
-    ``pose_range`` (1-based, inclusive) or ``pose_indices`` (an NPY file of 0-based global
-    ids) restricts the converted poses; the minfor arrays are then indexed locally.
-    """
+def _prepare_models(protein_pdb, sequence, exclude, work):
+    """Reduce the receptor and build the ligand library arrays, as score.sh does."""
     commands = [
         [sys.executable, str(_ALARIC / "parse_pdb.py"), str(protein_pdb), str(work / "receptor-ppdb.npy")],
         [sys.executable, str(_ROOT / "util" / "reduce-npy.py"), str(work / "receptor-ppdb.npy"), str(work / "receptor")],
         [sys.executable, str(_ROOT / "util" / "get-reduced-library.py"), sequence, str(work / "ligand-ensemble.npy"),
          *[argument for code in exclude for argument in ("-x", code)]],
         [sys.executable, str(_ROOT / "util" / "ligand-atomtypes.py"), "--sequence", sequence, str(work / "ligand-atomtypes.npy")],
-        [sys.executable, str(_ALARIC / "convert_poses.py"), "--pose-dir", str(pose_dir), "--sequence", sequence,
-         "--output-prefix", str(work / "poses")],
     ]
-    commands[-1].extend(argument for code in exclude for argument in ("--pdb-exclude", code))
-    if pose_range is not None:
-        commands[-1].extend(["--pose-range", str(pose_range[0]), str(pose_range[1])])
-    if pose_indices is not None:
-        commands[-1].extend(["--pose-indices", str(pose_indices)])
     for command in commands:
         subprocess.run(command, check=True)
+
+
+def _convert_poses(pose_dir, sequence, exclude, work, *, pose_range=None, pose_indices=None):
+    """Convert poses to the minfor rotvec arrays (``work/poses.*``)."""
+    command = [sys.executable, str(_ALARIC / "convert_poses.py"), "--pose-dir", str(pose_dir),
+               "--sequence", sequence, "--output-prefix", str(work / "poses")]
+    command.extend(argument for code in exclude for argument in ("--pdb-exclude", code))
+    if pose_range is not None:
+        command.extend(["--pose-range", str(pose_range[0]), str(pose_range[1])])
+    if pose_indices is not None:
+        command.extend(["--pose-indices", str(pose_indices)])
+    subprocess.run(command, check=True)
+
+
+def _prepare_minfor_inputs(pose_dir, protein_pdb, sequence, exclude, work, *, pose_range=None, pose_indices=None):
+    """Prepare the same receptor, library and pose arrays consumed by score.sh.
+
+    ``pose_range`` (1-based, inclusive) or ``pose_indices`` (an NPY file of 0-based global
+    ids) restricts the converted poses; the minfor arrays are then indexed locally.
+    """
+    _prepare_models(protein_pdb, sequence, exclude, work)
+    _convert_poses(pose_dir, sequence, exclude, work, pose_range=pose_range, pose_indices=pose_indices)
+
+
+def _prepare_survivors(pose_dir, protein_pdb, sequence, exclude, work, threshold, *, nprocs, pose_range=None):
+    """Prepare the minfor arrays for the poses that survive the lower-bound prefilter.
+
+    Returns ``(survivors, stats)``: the 0-based global ids (ascending, uint64) of the poses
+    of ``pose_dir`` (or of the 1-based inclusive ``pose_range``) whose rigorous energy lower
+    bound does not exceed the threshold (see lower_bound.py), and the prefilter counts. The
+    prepared minfor arrays hold exactly these poses, in this order; every other pose has an
+    energy above the threshold and cannot pass the filter.
+    """
+    import lower_bound
+
+    _prepare_models(protein_pdb, sequence, exclude, work)
+    survivors, stats = lower_bound.prefilter(pose_dir, work, sequence=sequence, exclude=exclude,
+                                             threshold=threshold, pose_range=pose_range, nthreads=nprocs)
+    if len(survivors):
+        path = work / "survivors.npy"
+        np.save(path, survivors, allow_pickle=False)
+        _convert_poses(pose_dir, sequence, exclude, work, pose_indices=path)
+    return survivors, stats
 
 
 def _cascade_minfor(nposes, steps, minimum, invoke):
@@ -235,7 +271,8 @@ def run_energy_filter(
     chunk_poses: int = 10_000,
     minfor_batch_size: int = DEFAULT_MINFOR_BATCH_SIZE,
 ) -> dict[str, Any]:
-    """Run compiled minfor filters and retain passing poses in original order."""
+    """Prefilter by lower bound, run compiled minfor filters on the survivors, and retain
+    passing poses in original order."""
     if nprocs is None:
         nprocs = default_nprocs()
     pose_dir, protein_pdb, output_dir = Path(pose_dir), Path(protein_pdb), Path(output_dir)
@@ -245,16 +282,17 @@ def run_energy_filter(
     output_dir.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="energy-filter-") as temporary:
         work = Path(temporary)
-        _prepare_minfor_inputs(pose_dir, protein_pdb, sequence, exclude, work)
-        poses = np.load(work / "poses.rotvec.npy", mmap_mode="r", allow_pickle=False)
-        nposes = len(poses)
-        del poses
-        invoke = _MinforInvoker(work, nposes, protein_range=protein_range, epsilon=epsilon,
-                                threshold=threshold, batch_size=minfor_batch_size)
-        kept_ids, stats = _cascade_minfor(nposes, steps, minimum, invoke)
-        return _publish(pose_dir, protein_pdb, output_dir, kept_ids, stats, work,
+        survivors, bound = _prepare_survivors(pose_dir, protein_pdb, sequence, exclude, work, threshold,
+                                              nprocs=nprocs)
+        count = len(survivors)
+        invoke = (_MinforInvoker(work, count, protein_range=protein_range, epsilon=epsilon,
+                                 threshold=threshold, batch_size=minfor_batch_size) if count else None)
+        kept, stats = _cascade_minfor(count, steps, minimum, invoke)
+        stats["lower_bound"] = bound
+        return _publish(pose_dir, protein_pdb, output_dir, survivors[kept.astype(np.intp)], stats, work,
                         epsilon=epsilon, threshold=threshold, fragment=fragment,
-                        protein_range=protein_range, nposes=nposes, invocations=invoke.count,
+                        protein_range=protein_range, nposes=bound["input_count"],
+                        invocations=invoke.count if count else 0,
                         nprocs=nprocs, chunk_poses=chunk_poses)
 
 
@@ -270,7 +308,7 @@ def add_filter_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
     parser.add_argument("--cascade", required=True, help="JSON list of grid steps")
     parser.add_argument("--min-cascade", required=True, type=int)
     parser.add_argument("--pdb-exclude", action="extend", nargs="+", default=[])
-    # Non-load-bearing (selection workers only); unspecified follows default_nprocs().
+    # Non-load-bearing (lower-bound threads and selection workers); unspecified follows default_nprocs().
     parser.add_argument("--nprocs", type=int, default=default_nprocs())
     # Non-load-bearing: rows per selection chunk when the kept poses are written out.
     parser.add_argument("--chunk-poses", type=int, default=10_000)

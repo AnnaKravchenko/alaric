@@ -48,15 +48,22 @@ class FakeInvoker:
         return local[white], local[grey], UNSAFE[index][ids[grey]]
 
 
-def _fake_prepare(pose_dir, protein, sequence, exclude, work, *, pose_range=None, pose_indices=None):
-    if pose_range is not None:
-        ids = np.arange(pose_range[0] - 1, pose_range[1])
-    elif pose_indices is not None:
-        ids = np.load(pose_indices).astype(np.int64)
-    else:
-        ids = np.arange(N)
+# A valid lower-bound prefilter only drops poses whose exact energy is above the threshold.
+# None keeps every pose (the cascade alone); a float drops poses above THRESHOLD + that.
+PREFILTER_SLACK = None
+
+
+def _fake_prepare_survivors(pose_dir, protein, sequence, exclude, work, threshold, *, nprocs, pose_range=None):
+    first, last = (1, N) if pose_range is None else pose_range
+    ids = np.arange(first - 1, last)
+    if PREFILTER_SLACK is not None:
+        ids = ids[EXACT[ids] <= THRESHOLD + PREFILTER_SLACK]
     np.save(Path(work) / "ids.npy", ids)
     np.save(Path(work) / "poses.rotvec.npy", np.zeros((len(ids), 6)))
+    stats = {"method": "lower-bound", "version": 1, "cell_divisor": 3, "subboxes": 2, "margin": 0.05,
+             "input_count": last - first + 1, "survivor_count": len(ids), "lookups": 0, "grids": 1,
+             "grid_cells": 0}
+    return ids.astype(np.uint64), stats
 
 
 def _fake_publish(pose_dir, protein, output_dir, kept_ids, stats, work, *, invocations, **kwargs):
@@ -65,7 +72,7 @@ def _fake_publish(pose_dir, protein, output_dir, kept_ids, stats, work, *, invoc
 
 @pytest.fixture
 def fake_minfor(monkeypatch):
-    monkeypatch.setattr(efa, "_prepare_minfor_inputs", _fake_prepare)
+    monkeypatch.setattr(efa, "_prepare_survivors", _fake_prepare_survivors)
     monkeypatch.setattr(efa, "_MinforInvoker", FakeInvoker)
     monkeypatch.setattr(efa, "_publish", _fake_publish)
     monkeypatch.setattr(efc, "_total_poses", lambda pose_dir: N)
@@ -83,9 +90,11 @@ def _args(tmp_path, mode, minimum, nchunks, **extra):
     return efc.build_parser().parse_args(argv)
 
 
+@pytest.mark.parametrize("slack", [None, 0.5])
 @pytest.mark.parametrize("minimum", [0, 60, 200, 1000])
 @pytest.mark.parametrize("nchunks", [1, 3, 7, 450])
-def test_chunked_filter_matches_gridless(tmp_path, fake_minfor, minimum, nchunks):
+def test_chunked_filter_matches_gridless(tmp_path, fake_minfor, monkeypatch, minimum, nchunks, slack):
+    monkeypatch.setattr(sys.modules[__name__], "PREFILTER_SLACK", slack)
     for index in range(1, nchunks + 1):
         efc.run_chunk(_args(tmp_path, "chunk", minimum, nchunks, chunk_index=index))
     result = efc.run_assemble(_args(tmp_path, "assemble", minimum, nchunks, output=tmp_path / "out"))
@@ -96,7 +105,10 @@ def test_chunked_filter_matches_gridless(tmp_path, fake_minfor, minimum, nchunks
     for r in records:
         for count in r["stats"]["grid_counts"]:
             assert count >= minimum
-    if N // nchunks < minimum:
+    bound = result["stats"]["lower_bound"]
+    survivors = N if slack is None else int(np.count_nonzero(EXACT <= THRESHOLD + slack))
+    assert bound["input_count"] == N and bound["survivor_count"] == survivors
+    if slack is None and N // nchunks < minimum:
         assert result["stats"]["grid_counts"] == []
         assert result["stats"]["gridless_count"] == N
 
@@ -122,7 +134,7 @@ def test_chunk_retry_skips_completed_output(tmp_path, fake_minfor, monkeypatch, 
     def unexpected_prepare(*args, **kwargs):
         pytest.fail("completed chunk was recomputed")
 
-    monkeypatch.setattr(efa, "_prepare_minfor_inputs", unexpected_prepare)
+    monkeypatch.setattr(efa, "_prepare_survivors", unexpected_prepare)
     assert efc.run_chunk(args) == record
     assert {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in final.iterdir()} == before
     assert "already complete; skipping" in capsys.readouterr().err
@@ -137,7 +149,7 @@ def test_chunk_retry_recomputes_unpublished_output(tmp_path, fake_minfor, monkey
 
     with monkeypatch.context() as patch:
         if stage == "prepare":
-            patch.setattr(efa, "_prepare_minfor_inputs", terminate)
+            patch.setattr(efa, "_prepare_survivors", terminate)
         else:
             patch.setattr(Path, "rename", terminate)
         with pytest.raises(SystemExit, match="simulated termination"):
@@ -290,7 +302,7 @@ def test_chunk_rejects_and_recomputes_old_record_schema(tmp_path, fake_minfor):
     with pytest.raises(ValueError, match="stale chunk record.*schema"):
         efc.run_assemble(_args(tmp_path, "assemble", 60, 1, output=tmp_path / "out"))
     updated = efc.run_chunk(args)
-    assert updated["schema"] == efc.RECORD_SCHEMA == 2
+    assert updated["schema"] == efc.RECORD_SCHEMA == 3
 
 
 def test_minfor_batch_size_is_a_separate_default_and_reaches_minfor(tmp_path, monkeypatch):
