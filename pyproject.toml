@@ -45,6 +45,7 @@ alaric-result-download = "alaric.middle.result:download_main"
 alaric-provenance-download = "alaric.middle.result:provenance_download_main"
 alaric-result-upload = "alaric.middle.result:upload_main"
 alaric-propagate-provenance = "alaric.middle.propagate_provenance:main"
+alaric-stat-poses = "alaric.stat_poses:main"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
