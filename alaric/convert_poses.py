@@ -76,43 +76,34 @@ def _load_library(sequence: str, excluded_pdb_codes: list[str] | None = None):
 
 def _process_chunk(
     chunk,
-    lib,
-    rotvec_cache: dict[int, np.ndarray],
-) -> tuple[np.ndarray, np.ndarray]:
-    """Convert one PoseChunk → (rotvec_dofs, conformer_ids)."""
-    n = len(chunk)
-    conformer_ids = chunk.conformers.astype(np.int32)
-    rotamer_ids = chunk.rotamers.astype(np.intp)
+    rotamers,
+    rotamer_offsets: np.ndarray,
+    rotvec_dofs: np.ndarray,
+) -> None:
+    """Write the selected rotations and translations into the output slice."""
+    conformers = chunk.conformers
+    try:
+        starts = rotamer_offsets[:-1][conformers]
+        counts = rotamer_offsets[1:][conformers] - starts
+    except IndexError as exc:
+        raise ValueError(f"Conformer index {int(conformers.max())} out of range") from exc
 
-    rotvec_dofs = np.empty((n, 6), dtype=np.float64)
-    rotvec_dofs[:, 3:] = chunk.translations_grid.astype(np.float64) * GRID_SPACING
+    rotamer_ids = chunk.rotamers
+    bad = rotamer_ids >= counts
+    if bad.any():
+        bad_rows = np.flatnonzero(bad)
+        row = bad_rows[np.argmin(conformers[bad_rows])]
+        raise ValueError(
+            f"Rotamer index {int(rotamer_ids[row])} out of range "
+            f"for conformer {int(conformers[row])} (n_rotamers={int(counts[row])})"
+        )
 
-    sort_idx = np.argsort(conformer_ids, kind="stable")
-    sorted_conf = conformer_ids[sort_idx]
-    boundaries = np.flatnonzero(np.diff(sorted_conf)) + 1
-    group_starts = np.empty(len(boundaries) + 2, dtype=np.intp)
-    group_starts[0] = 0
-    group_starts[-1] = n
-    group_starts[1:-1] = boundaries
-
-    for start, end in zip(group_starts[:-1], group_starts[1:]):
-        rows = sort_idx[start:end]
-        conf = int(sorted_conf[start])
-        rv = rotvec_cache.get(conf)
-        if rv is None:
-            rv = _rotvecs_for(lib.get_rotamers(conf))
-            rotvec_cache[conf] = rv
-        group_rots = rotamer_ids[rows]
-        bad = group_rots >= len(rv)
-        if np.any(bad):
-            bad_pos = int(np.flatnonzero(bad)[0])
-            raise ValueError(
-                f"Rotamer index {int(group_rots[bad_pos])} out of range "
-                f"for conformer {conf} (n_rotamers={len(rv)})"
-            )
-        rotvec_dofs[rows, :3] = rv[group_rots]
-
-    return rotvec_dofs, conformer_ids
+    starts += rotamer_ids
+    rotvec_dofs[:, :3] = _rotvecs_for(rotamers[starts])
+    np.multiply(
+        chunk.translations_grid, GRID_SPACING,
+        out=rotvec_dofs[:, 3:], dtype=np.float64,
+    )
 
 
 def convert_arc_dir(
@@ -136,28 +127,39 @@ def convert_arc_dir(
     if pose_indices is not None and pose_range is not None:
         raise ValueError("pose_indices and pose_range are mutually exclusive")
     lib = _load_library(sequence, excluded_pdb_codes)
-    rotvec_cache: dict[int, np.ndarray] = {}
-    rotvec_chunks: list[np.ndarray] = []
-    conf_chunks: list[np.ndarray] = []
 
     if pose_indices is not None:
-        chunks = [select_pose_indices(pose_dir, pose_indices)]
+        chunk = select_pose_indices(pose_dir, pose_indices)
+        nposes = len(chunk)
+        chunks = (chunk,)
     else:
-        chunks = PoseReader(pose_dir, pose_range=pose_range).iter_chunks()
+        reader = PoseReader(pose_dir, pose_range=pose_range, rows_per_chunk=250_000)
+        nposes = reader.selected_poses
+        chunks = reader.iter_chunks()
+
+    rotvec_dofs = np.empty((nposes, 6), dtype=np.float64)
+    conformers = np.empty(nposes, dtype=np.int32)
+    if nposes == 0:
+        return rotvec_dofs, conformers
+
+    if lib.rotaconformers is None:
+        raise AttributeError("Library has no rotamers")
+    index = lib.rotaconformers_index
+    assert index is not None
+    # The library stores cumulative end offsets, so prepend the first start.
+    rotamer_offsets = np.empty(len(index) + 1, dtype=np.intp)
+    rotamer_offsets[0] = 0
+    rotamer_offsets[1:] = index
+
+    start = 0
     for chunk in chunks:
-        if len(chunk) == 0:
-            continue
-        rv_chunk, conf_chunk = _process_chunk(chunk, lib, rotvec_cache)
-        rotvec_chunks.append(rv_chunk)
-        conf_chunks.append(conf_chunk)
-
-    if not rotvec_chunks:
-        return np.empty((0, 6), dtype=np.float64), np.empty((0,), dtype=np.int32)
-
-    return (
-        np.concatenate(rotvec_chunks, axis=0),
-        np.concatenate(conf_chunks, axis=0),
-    )
+        end = start + len(chunk)
+        _process_chunk(chunk, lib.rotaconformers, rotamer_offsets, rotvec_dofs[start:end])
+        conformers[start:end] = chunk.conformers
+        start = end
+    if start != nposes:
+        raise ValueError(f"Expected {nposes} poses, read {start} from {pose_dir}")
+    return rotvec_dofs, conformers
 
 
 def main() -> None:
