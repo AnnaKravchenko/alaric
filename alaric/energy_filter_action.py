@@ -85,13 +85,10 @@ def _prepare_survivors(pose_dir, protein_pdb, sequence, exclude, work, threshold
 
     print("Energy filter: preparing models for the lower-bound prefilter", file=sys.stderr, flush=True)
     _prepare_models(protein_pdb, sequence, exclude, work)
-    survivors, stats = lower_bound.prefilter(pose_dir, work, sequence=sequence, exclude=exclude,
-                                             threshold=threshold, pose_range=pose_range, nthreads=nprocs)
-    if len(survivors):
-        path = work / "survivors.npy"
-        np.save(path, survivors, allow_pickle=False)
-        _convert_poses(pose_dir, sequence, exclude, work, pose_indices=path)
-    return survivors, stats
+    return lower_bound.prefilter(
+        pose_dir, work, sequence=sequence, exclude=exclude, threshold=threshold,
+        pose_range=pose_range, nthreads=nprocs, minfor_output_prefix=work / "poses",
+    )
 
 
 def _cascade_minfor(nposes, steps, minimum, invoke):

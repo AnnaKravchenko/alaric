@@ -315,15 +315,18 @@ def _groups(files, rmax: float, ntypes: int, max_bytes: int):
 
 def prefilter(pose_dir, work, *, sequence: str, exclude: list[str], threshold: float,
               pose_range: tuple[int, int] | None = None, nthreads: int = 1,
-              attract_par_npz=None, max_grid_bytes: int = MAX_GRID_BYTES):
+              attract_par_npz=None, max_grid_bytes: int = MAX_GRID_BYTES,
+              minfor_output_prefix: Path | None = None):
     """Return (survivor ids, stats) for the poses of ``pose_dir`` (optionally a 1-based range).
 
     ``work`` must hold receptor-coor.npy, receptor-atomtypes.npy, ligand-ensemble.npy and
     ligand-atomtypes.npy, as prepared for minfor. Survivor ids are 0-based global pose ids,
     ascending, as uint64. Poses outside ``pose_range`` are not returned.
+    If ``minfor_output_prefix`` is given and any poses survive, write their converted
+    arrays in the same order using the rows already read by the scan.
     """
-    from convert_poses import _load_library
-    from poses import read_arc_file
+    from convert_poses import _load_library, convert_pose_chunks, save_converted_poses
+    from poses import decode_pose_rows, read_arc_file
 
     pose_dir, work = Path(pose_dir), Path(work)
     if attract_par_npz is None:
@@ -355,6 +358,7 @@ def prefilter(pose_dir, work, *, sequence: str, exclude: list[str], threshold: f
 
     library = _load_library(sequence, exclude)
     survivors, lookups, cells, order = [], 0, 0, None
+    survivor_chunks = []
     print(f"Energy filter: preparing lower-bound grids for {count:,} poses",
           file=sys.stderr, flush=True)
     groups = _groups(files, rmax, len(grid_types), max_grid_bytes)
@@ -394,8 +398,10 @@ def prefilter(pose_dir, work, *, sequence: str, exclude: list[str], threshold: f
                         raise RuntimeError(f"lower bound: {nerr} invalid pose(s) in a batch of {path.name}, "
                                            f"first at row {first + batch_start + first_err}")
                     lookups += nlook
-                    survivors.append(np.flatnonzero(mask).astype(np.uint64)
-                                     + np.uint64(start + first + batch_start))
+                    rows = np.flatnonzero(mask)
+                    survivors.append(rows.astype(np.uint64) + np.uint64(start + first + batch_start))
+                    if minfor_output_prefix is not None and rows.size:
+                        survivor_chunks.append(decode_pose_rows(M, O, batch[rows], bucket))
                     processed += len(batch)
                     now = time.perf_counter()
                     if batch_start + len(batch) == len(P) or now - last_report >= PREFILTER_REPORT_INTERVAL:
@@ -405,10 +411,15 @@ def prefilter(pose_dir, work, *, sequence: str, exclude: list[str], threshold: f
             filt.close()
         grid.close()
         t_filter += time.perf_counter() - tf
-    del library
     kept = np.concatenate(survivors)
     stats.update(survivor_count=int(len(kept)), lookups=int(lookups), grids=len(groups), grid_cells=int(cells))
     print(f"Energy filter: lower bound kept {len(kept)} of {count} poses "
           f"({lookups / count:.2f} lookups per pose, bead order {order.tolist()}; grids {t_build:.1f} s, "
           f"filter {t_filter:.1f} s, total {time.perf_counter() - t0:.1f} s)", file=sys.stderr, flush=True)
+    if minfor_output_prefix is not None and len(kept):
+        start_conversion = time.perf_counter()
+        arrays = convert_pose_chunks(survivor_chunks, len(kept), library)
+        save_converted_poses(minfor_output_prefix, *arrays)
+        print(f"Energy filter: converted {len(kept):,} survivors in "
+              f"{time.perf_counter() - start_conversion:.2f} s", file=sys.stderr, flush=True)
     return kept, stats

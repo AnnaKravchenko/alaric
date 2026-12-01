@@ -464,12 +464,10 @@ def select_pose_indices(pose_dir: str | Path, pose_indices: np.ndarray) -> PoseC
             np.intp,
             copy=False,
         )
-        P_selected = P[rel]
-        grid = O.astype(np.int32) + bucket_size * M.astype(np.int32)
-        selected_translations = grid[P_selected[:, 2].astype(np.int64)]
-        conformers.append(P_selected[:, 0].astype(np.uint16, copy=False))
-        rotamers.append(P_selected[:, 1].astype(np.uint16, copy=False))
-        translations.append(selected_translations.astype(np.int16, copy=False))
+        chunk = decode_pose_rows(M, O, P[rel], bucket_size)
+        conformers.append(chunk.conformers)
+        rotamers.append(chunk.rotamers)
+        translations.append(chunk.translations_grid)
 
     if not conformers:
         raise RuntimeError("no selected poses were read")
@@ -540,6 +538,16 @@ class PoseChunk:
 
     def __len__(self) -> int:
         return len(self.conformers)
+
+
+def decode_pose_rows(M: np.ndarray, O: np.ndarray, P: np.ndarray, bucket_size: int) -> PoseChunk:
+    """Decode a subset of rows from an already validated .arc file."""
+    translations = O[P[:, 2]].astype(np.int32) + bucket_size * M.astype(np.int32)
+    return PoseChunk(
+        conformers=P[:, 0].astype(np.uint16, copy=False),
+        rotamers=P[:, 1].astype(np.uint16, copy=False),
+        translations_grid=translations.astype(np.int16, copy=False),
+    )
 
 
 @dataclass(frozen=True)

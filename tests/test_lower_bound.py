@@ -196,6 +196,7 @@ def _write_pool(tmp_path, rng):
 
 def test_prefilter_over_a_pose_dir(system, tmp_path, monkeypatch, capsys):
     import convert_poses
+    import poses
     from poses import PoseReader
 
     rng = np.random.default_rng(23)
@@ -249,7 +250,22 @@ def test_prefilter_over_a_pose_dir(system, tmp_path, monkeypatch, capsys):
     np.testing.assert_array_equal(split, full)
 
     first, last = sizes[0] - 100, sizes[0] + sizes[1] + 50
-    part, stats_part = lb.prefilter(pool, work, sequence="AA", exclude=[], threshold=threshold, nthreads=2,
-                                    pose_range=(first, last), attract_par_npz=PAR)
+    prefix = work / "poses"
+    archives_read = []
+    read_arc_file = poses.read_arc_file
+
+    def track_archive_read(path):
+        archives_read.append(path)
+        return read_arc_file(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(poses, "read_arc_file", track_archive_read)
+        part, stats_part = lb.prefilter(pool, work, sequence="AA", exclude=[], threshold=threshold, nthreads=2,
+                                        pose_range=(first, last), attract_par_npz=PAR,
+                                        minfor_output_prefix=prefix)
+    assert archives_read == sorted(pool.glob("poses-*.arc*"))
     assert stats_part["input_count"] == last - first + 1
     np.testing.assert_array_equal(part, full[(full >= first - 1) & (full < last)])
+    expected = convert_poses.convert_arc_dir(pool, None, "AA", pose_indices=part)
+    for kind, array in zip(("rotvec", "conformers"), expected):
+        np.testing.assert_array_equal(np.load(work / f"poses.{kind}.npy"), array)

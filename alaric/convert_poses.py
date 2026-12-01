@@ -106,6 +106,38 @@ def _process_chunk(
     )
 
 
+def convert_pose_chunks(chunks, nposes: int, lib) -> tuple[np.ndarray, np.ndarray]:
+    """Convert decoded pose chunks into the arrays consumed by the scorer."""
+    rotvec_dofs = np.empty((nposes, 6), dtype=np.float64)
+    conformers = np.empty(nposes, dtype=np.int32)
+    if nposes == 0:
+        return rotvec_dofs, conformers
+
+    if lib.rotaconformers is None:
+        raise AttributeError("Library has no rotamers")
+    index = lib.rotaconformers_index
+    assert index is not None
+    # The library stores cumulative end offsets, so prepend the first start.
+    rotamer_offsets = np.empty(len(index) + 1, dtype=np.intp)
+    rotamer_offsets[0] = 0
+    rotamer_offsets[1:] = index
+
+    start = 0
+    for chunk in chunks:
+        end = start + len(chunk)
+        _process_chunk(chunk, lib.rotaconformers, rotamer_offsets, rotvec_dofs[start:end])
+        conformers[start:end] = chunk.conformers
+        start = end
+    if start != nposes:
+        raise ValueError(f"Expected {nposes} poses, read {start}")
+    return rotvec_dofs, conformers
+
+
+def save_converted_poses(prefix: str | Path, rotvec_dofs: np.ndarray, conformers: np.ndarray) -> None:
+    np.save(f"{prefix}.rotvec.npy", rotvec_dofs)
+    np.save(f"{prefix}.conformers.npy", conformers)
+
+
 def convert_arc_dir(
     pose_dir: Path,
     pose_range: tuple[int, int] | None,
@@ -137,29 +169,7 @@ def convert_arc_dir(
         nposes = reader.selected_poses
         chunks = reader.iter_chunks()
 
-    rotvec_dofs = np.empty((nposes, 6), dtype=np.float64)
-    conformers = np.empty(nposes, dtype=np.int32)
-    if nposes == 0:
-        return rotvec_dofs, conformers
-
-    if lib.rotaconformers is None:
-        raise AttributeError("Library has no rotamers")
-    index = lib.rotaconformers_index
-    assert index is not None
-    # The library stores cumulative end offsets, so prepend the first start.
-    rotamer_offsets = np.empty(len(index) + 1, dtype=np.intp)
-    rotamer_offsets[0] = 0
-    rotamer_offsets[1:] = index
-
-    start = 0
-    for chunk in chunks:
-        end = start + len(chunk)
-        _process_chunk(chunk, lib.rotaconformers, rotamer_offsets, rotvec_dofs[start:end])
-        conformers[start:end] = chunk.conformers
-        start = end
-    if start != nposes:
-        raise ValueError(f"Expected {nposes} poses, read {start} from {pose_dir}")
-    return rotvec_dofs, conformers
+    return convert_pose_chunks(chunks, nposes, lib)
 
 
 def main() -> None:
@@ -201,8 +211,7 @@ def main() -> None:
     )
 
     prefix = args.output_prefix
-    np.save(prefix + ".rotvec.npy", rotvec_dofs)
-    np.save(prefix + ".conformers.npy", conformers)
+    save_converted_poses(prefix, rotvec_dofs, conformers)
     print(
         f"Wrote {prefix}.rotvec.npy ({rotvec_dofs.shape}) "
         f"and {prefix}.conformers.npy ({conformers.shape})"
