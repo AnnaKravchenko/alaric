@@ -985,6 +985,11 @@ def run_pooled_trace_grow(
         restrict_index,
     )
     total_work = int(work.sum())
+    print(
+        f"      trace work: {total_work} rotamer pairs over "
+        f"{len(target_conformers)} target conformers",
+        file=sys.stderr,
+    )
     progress_options = dict(
         total=total_work,
         desc=progress_desc,
