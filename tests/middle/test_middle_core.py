@@ -16,6 +16,7 @@ from alaric.mask_common_conformer import main as mask_common_conformer_main
 import alaric.middle.deploy as deploy_module
 import alaric.middle.result as result_module
 from alaric.middle.checksum import byte_checksum, write_array_sidecar, write_pose_sidecars
+from alaric.middle.backend import template_context
 from alaric.middle.deploy import deploy, generate_check_sh, generate_chunk_files, generate_run_sh
 from alaric.middle.errors import GraphError, MiddleError, SchemaError
 from alaric.middle.graph import ActionGraph
@@ -427,7 +428,7 @@ def test_grow_test_deploy_renders_single_conformer(tmp_path: Path) -> None:
 
     files = generate_chunk_files(project, action, "local-chunk", nchunks=2)
     assert "--conformer 7" in files["chunk1.sh"]
-    assert "--pose-range \"$FIRST\" \"$LAST\"" in files["chunk1.sh"]
+    assert "--target-chunk \"$IDX\" \"$NCHUNKS\"" in files["chunk1.sh"]
     sigil = (tmp_path / "frag5-fwd" / "sigil.txt").read_text().strip()
     assert (tmp_path / "CACHE" / "parameters" / sigil).is_file()
 
@@ -593,8 +594,12 @@ def test_remote_chunk_python_paths_are_expandvars_compatible(tmp_path: Path) -> 
     compute_project_sigils(project)
     action = ActionGraph(project).build()["frag5-fwd"]
 
-    files = generate_chunk_files(project, action, "remote-chunk", nchunks=3)
-    body = "\n".join(files.values())
+    # The built-in grow chunk templates chunk by target conformer and no longer embed
+    # a Python path, but the context still offers one to project templates.
+    context = template_context(
+        action, alaric_dir="ALARIC", output_dir="OUT", location="remote"
+    )
+    body = f"os.path.expandvars({context['input_result_python']})"
 
     assert "os.path.expandvars('${ALARIC_REMOTE_RESULT_DIR}/" in body
     assert "os.path.expandvars('${ALARIC_REMOTE_RESULT_DIR:?}" not in body

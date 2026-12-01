@@ -28,7 +28,7 @@ from .sigil import compute_project_sigils
 # Actions that support chunked deployment, and their chunking axis:
 #   anchor / anchor-test -> conformers (--conformer-range)
 #   anchor-refe          -> conformers (--conformer-range)
-#   grow / grow-test    -> source poses (--pose-range)
+#   grow / grow-test    -> target conformers (--target-chunk, work-balanced)
 #   score / energy-filter -> input poses (global 1-based pose ranges)
 CHUNKABLE = {"anchor", "anchor-test", "anchor-refe", "grow", "grow-test", "score", "energy-filter"}
 # Actions whose producer writes an unorganized shard pool that the organize step then

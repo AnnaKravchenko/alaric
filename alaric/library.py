@@ -156,6 +156,8 @@ class Library:
 
     rotaconformers: Optional[np.ndarray]
         Optional: discrete rotamers (3x3 rotation matrices), concatenated for all conformers.
+        A SegmentedRotamers view instead of an ndarray when the factory loaded them
+        with mmap=True.
         Use get_rotamers() to get the rotamers for a specific conformer.
 
     rotaconformers_index: Optional[np.ndarray]
@@ -267,6 +269,89 @@ class Library:
             assert self.rotaconformers_index is None
 
 
+class SegmentedRotamers:
+    """Read-only array-like view of several rotamer arrays, as if concatenated.
+
+    ``LibraryFactory.load_rotaconformers(mmap=True)`` uses it to present the
+    memory-mapped primary and extension rotamer files as one array without copying
+    them. A conformer's rotamers never straddle a segment boundary, so the contiguous
+    slices taken by ``Library.get_rotamers`` are zero-copy views into one segment.
+    Other indexing (integer arrays, boolean masks, slices across a boundary,
+    ``np.asarray``) works too, but copies.
+    """
+
+    def __init__(self, segments: Sequence[np.ndarray]) -> None:
+        if not segments:
+            raise ValueError("SegmentedRotamers needs at least one segment")
+        tail = tuple(segments[0].shape[1:])
+        if any(tuple(segment.shape[1:]) != tail for segment in segments):
+            raise ValueError("rotamer segments must agree on all but the first axis")
+        self._segments = tuple(segments)
+        self._bounds = np.cumsum(
+            [0] + [len(segment) for segment in segments], dtype=np.int64
+        )
+        self.dtype = np.result_type(*segments)
+        self.shape = (int(self._bounds[-1]),) + tail
+        self.ndim = len(self.shape)
+
+    def __len__(self) -> int:
+        return self.shape[0]
+
+    def _segment_of(self, index: int) -> int:
+        return int(np.searchsorted(self._bounds, index, side="right")) - 1
+
+    def __getitem__(self, key):
+        if isinstance(key, tuple):
+            if not key:
+                return np.asarray(self)
+            head = self[key[0]]
+            if isinstance(key[0], (int, np.integer)):
+                return head[key[1:]]
+            return head[(slice(None),) + key[1:]]
+        if isinstance(key, slice):
+            start, stop, step = key.indices(len(self))
+            if step == 1:
+                if stop <= start:
+                    return np.empty((0,) + self.shape[1:], dtype=self.dtype)
+                segment = self._segment_of(start)
+                low = int(self._bounds[segment])
+                if stop <= int(self._bounds[segment + 1]):
+                    return self._segments[segment][start - low : stop - low]
+            return self._take(np.arange(start, stop, step, dtype=np.int64))
+        if isinstance(key, (int, np.integer)):
+            index = int(key)
+            if index < 0:
+                index += len(self)
+            if not 0 <= index < len(self):
+                raise IndexError(f"rotamer index {key} out of range for {len(self)}")
+            segment = self._segment_of(index)
+            return self._segments[segment][index - int(self._bounds[segment])]
+        return self._take(np.asarray(key))
+
+    def _take(self, indices: np.ndarray) -> np.ndarray:
+        if indices.dtype == bool:
+            if indices.shape != (len(self),):
+                raise IndexError("boolean index must match the rotamer count")
+            indices = np.flatnonzero(indices)
+        if not np.issubdtype(indices.dtype, np.integer):
+            raise IndexError("rotamer indices must be integers")
+        indices = indices.astype(np.int64, copy=True)
+        indices[indices < 0] += len(self)
+        if indices.size and (indices.min() < 0 or indices.max() >= len(self)):
+            raise IndexError("rotamer index out of range")
+        out = np.empty(indices.shape + self.shape[1:], dtype=self.dtype)
+        owners = np.searchsorted(self._bounds, indices, side="right") - 1
+        for segment_index, segment in enumerate(self._segments):
+            mine = owners == segment_index
+            if np.any(mine):
+                out[mine] = segment[indices[mine] - self._bounds[segment_index]]
+        return out
+
+    def __array__(self, dtype=None, copy=None) -> np.ndarray:
+        out = np.concatenate(self._segments)
+        return out if dtype is None else out.astype(dtype, copy=False)
+
+
 class LibraryFactory:
     def __init__(
         self,
@@ -328,10 +413,19 @@ class LibraryFactory:
         self.rotaconformers_extension_file = rotaconformers_extension_file
         self.rotaconformers_extension_index_file = rotaconformers_extension_index_file
 
-    def load_rotaconformers(self) -> None:
-        """Load the rotamers from file into memory.
-        Convert them into rotation matrix form.
-        This is expensive, both in terms of disk I/O and in terms of memory,
+    def load_rotaconformers(self, *, mmap: bool = False) -> None:
+        """Load the rotamers from file.
+
+        By default they are read into memory. The primary and extension files are
+        copied into one preallocated array, so the peak is the final size rather than
+        the 2x of concatenating two loaded arrays.
+
+        With mmap=True the files are memory-mapped read-only and presented as one
+        array through SegmentedRotamers, without copying. Only the pages that are
+        actually used are read. They are shared with every other process that maps
+        the same files (fork workers and separate jobs on the node alike), and the
+        kernel can drop them under memory pressure. Use this when a consumer touches
+        only part of the library through Library.get_rotamers (grow, anchor-refe).
 
         If the rotaconformers have been loaded already, do nothing."""
         if self.rotaconformers is not None:
@@ -340,24 +434,34 @@ class LibraryFactory:
         rotaconformers_index = None
         if self.rotaconformers_file:
             assert self.rotaconformers_index_file is not None
-            rotaconformers = np.load(self.rotaconformers_file)
             rotaconformers_index = np.load(self.rotaconformers_index_file)
             assert len(rotaconformers_index) == len(self.primary_coordinates)
-            if self.extension_coordinates is not None:
+            if self.extension_coordinates is None:
+                rotaconformers = np.load(
+                    self.rotaconformers_file, mmap_mode="r" if mmap else None
+                )
+            else:
                 assert self.rotaconformers_extension_file is not None
                 assert self.rotaconformers_extension_index_file is not None
-                rotaconformers_extension0 = np.load(self.rotaconformers_extension_file)
+                primary = np.load(self.rotaconformers_file, mmap_mode="r")
+                extension = np.load(self.rotaconformers_extension_file, mmap_mode="r")
                 rotaconformers_extension_index = np.load(
                     self.rotaconformers_extension_index_file
                 )
                 assert len(rotaconformers_extension_index) == len(
                     self.extension_coordinates
                 )
-                offset = len(rotaconformers)
-                rotaconformers = np.concatenate(
-                    (rotaconformers, rotaconformers_extension0)
-                )
-                del rotaconformers_extension0
+                offset = len(primary)
+                if mmap:
+                    rotaconformers = SegmentedRotamers((primary, extension))
+                else:
+                    rotaconformers = np.empty(
+                        (offset + len(extension),) + primary.shape[1:],
+                        dtype=np.result_type(primary, extension),
+                    )
+                    rotaconformers[:offset] = primary
+                    rotaconformers[offset:] = extension
+                    del primary, extension
                 rotaconformers_index = np.concatenate(
                     (rotaconformers_index, rotaconformers_extension_index + offset)
                 )
@@ -925,7 +1029,9 @@ def load_crmsds(
         else np.empty((0,), dtype=np.intp)
     )
     if ab_replacements.size or bc_replacements.size:
-        crmsds = crmsds.astype(float, copy=True)
+        # np.load returned a private, writable array: only convert, never copy a
+        # float64 matrix (0.5-0.8 GB) just to patch some rows and columns of it.
+        crmsds = crmsds.astype(float, copy=False)
     for row in ab_replacements.tolist():
         crmsds[row, :] = superimpose_array(
             bc_library.coordinates,

@@ -119,8 +119,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=50_000_000,
         metavar="N",
         help=(
-            "Approximate weighted pose cache before flushing to disk; unsorted poses "
-            "count as 7 and sorted poses count as 1 (default: 50000000)."
+            "Approximate weighted pose cache before flushing to disk, in total over "
+            "all worker processes (each gets an equal share); unsorted poses count "
+            "as 7 and sorted poses count as 1 (default: 50000000)."
         ),
     )
     parser.add_argument(
@@ -144,8 +145,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=1,
         metavar="N",
         help=(
-            "Number of parallel worker processes, each handling a slice of conformers "
-            "and writing to the same output directory (default: 1)."
+            "Number of parallel worker processes. They claim conformers one at a "
+            "time and write to the same output directory (default: 1)."
         ),
     )
     conformer_group = parser.add_mutually_exclusive_group()
@@ -222,7 +223,9 @@ def load_library(
     if sequence not in dinucleotide_libraries:
         raise ValueError(f"Unsupported sequence: {sequence}")
     factory = dinucleotide_libraries[sequence]
-    factory.load_rotaconformers()
+    # Memory-mapped: a --conformer-range chunk reads only the rotamers of its
+    # conformers, and processes on one node share those pages.
+    factory.load_rotaconformers(mmap=True)
     pdb_code_filter: str | list[str] | None = None
     if excluded_pdb_codes:
         pdb_code_filter = sorted(excluded_pdb_codes)

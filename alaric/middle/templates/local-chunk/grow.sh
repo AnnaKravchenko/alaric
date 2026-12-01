@@ -1,22 +1,12 @@
 NCHUNKS={{ nchunks }}
 IDX={{ chunk_index }}
-chunk_range() {
-  local total=$1 idx=$2 n=$3
-  local first=$(( (total * (idx - 1)) / n + 1 ))
-  local last=$(( (total * idx) / n ))
-  echo "$first $last"
-}
-TOTAL=$({{ python }} - <<"PY"
-from poses import PoseReader
-import os
-print(PoseReader.get_nposes(os.path.expandvars({{ input_result_python }})))
-PY
-)
-read FIRST LAST < <(chunk_range "$TOTAL" "$IDX" "$NCHUNKS")
+# Chunks split the target conformers into contiguous, work-balanced ranges
+# (--target-chunk), so each chunk reads only its own part of the fragment library.
 # Non-load-bearing tuning knobs (uncomment to override; they never change the result):
 grow_opts=(
-#  --nprocs 8
-#  --cache-size 100000000
+#  --nprocs 8              # default: the CPU allocation (SLURM_CPUS_PER_TASK)
+#  --cache-size 100000000  # pose cache, in total over the --nprocs workers
+#  --trace-block-mb 2
 )
 {{ python }} {{ alaric_dir }}/grow.py \
   --source-poses {{ input_result_path }} \
@@ -30,7 +20,7 @@ grow_opts=(
   {{ conformer_args }} \
   {{ exclude_args }} \
   --bucket-size 16 \
-  --pose-range "$FIRST" "$LAST" \
+  --target-chunk "$IDX" "$NCHUNKS" \
   --unorganized-subdirs \
   ${grow_opts[@]+"${grow_opts[@]}"}
 ### ORGANIZE ###
