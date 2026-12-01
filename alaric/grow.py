@@ -35,12 +35,20 @@ GRID_SPACING = sqrt(3.0) / 3.0
 MAX_OVERLAP_RMSD = 1.3
 ROTAMER_BATCH_SIZE = 4096
 RMSD_BOUNDARY_TOLERANCE = 2e-6
-TRACE_RMSD_BOUNDARY_TOLERANCE = BOUNDARY_RECOMPUTE_TOLERANCE
+# Grow decides most poses from a float32 trace SD and recomputes only those near a
+# threshold, with order-fixed arithmetic (_rotate_fixed_order). The trace SD's error
+# reaches ~1e-5 A RMSD (measured on the 1cvj pools, 2026-12-01), and its last bits
+# depend on the BLAS kernel and the block shape. Inside A11's 1e-5 A recompute zone,
+# that would let the block size and the CPU decide which poses survive. Grow therefore
+# recomputes a 10x wider zone, which contains A11's.
+TRACE_RMSD_BOUNDARY_TOLERANCE = 1e-4
+assert TRACE_RMSD_BOUNDARY_TOLERANCE >= BOUNDARY_RECOMPUTE_TOLERANCE
 # Upper bound, in MiB, on the block of float32 trace scores (source rotamers x target
 # rotamers) that the kernel computes and thresholds at once. Non-load-bearing: it never
 # changes the result, only the memory per worker and how well the passes over the
-# block stay in cache. Small blocks scale much better over cores (laptop, 8 workers:
-# 2 MiB 7.0x vs 32 MiB 4.9x); the value awaits cluster-node benchmarks.
+# block stay in cache. Chosen from the cluster node benchmark (2026-12-01, full
+# frag7-anchor-grown run, all cores): on the EPYC 9135 node 2 MiB was fastest (30.4x on
+# 32 cores; 32 MiB only 17.8x). On the E5-2680 v4 node, 1 MiB was 5% faster than 2.
 DEFAULT_TRACE_BLOCK_MB = 2.0
 
 
@@ -1102,6 +1110,13 @@ class _TraceBuffers:
         )
 
 
+def _trace_matmul(left: np.ndarray, right: np.ndarray, out: np.ndarray) -> None:
+    """The trace-score product (BLAS). Its last bits depend on shapes and the CPU;
+    decisions near thresholds therefore never rely on it (TRACE_RMSD_BOUNDARY_TOLERANCE).
+    """
+    np.matmul(left, right, out=out)
+
+
 def _trace_row_blocks(nrows: int, block_rows: int) -> np.ndarray:
     """Boundaries of near-equal row blocks of at most block_rows rows each."""
     nblocks = max(1, -(-nrows // block_rows))
@@ -1146,7 +1161,7 @@ def _thresholded_trace_hits(
 
     for block_start, block_stop in zip(bounds[:-1].tolist(), bounds[1:].tolist()):
         scores, below = buffers.views(block_stop - block_start, ncols)
-        np.matmul(source_trace_matrix[block_start:block_stop], rot_qq_flat_t, out=scores)
+        _trace_matmul(source_trace_matrix[block_start:block_stop], rot_qq_flat_t, scores)
         # In place, and bit-identical to row_offset - 2.0 * score.
         np.multiply(scores, -2.0, out=scores)
         np.add(scores, row_offsets[block_start:block_stop, None], out=scores)
@@ -1176,13 +1191,42 @@ class _TargetFrame:
 
     target_conformer: int
     coords_t: np.ndarray
-    centered_t: np.ndarray
     natoms: int
     total_overlap_sd: float
     rot_qq: np.ndarray
     means_q: np.ndarray
     rotamer_indices: np.ndarray
     allowed_by_rotamer: dict | None
+
+
+def _rotate_fixed_order(coords: np.ndarray, matrices: np.ndarray) -> np.ndarray:
+    """coords @ matrices[n] for every n, as (n, natoms, 3), in a fixed operation order.
+
+    The exact boundary check uses this instead of einsum(optimize=True), which goes
+    through BLAS. BLAS results differ in the last bits with the matrix shapes and the
+    CPU. The check decides poses whose RMSD lies within float32 noise of the
+    threshold, so with BLAS, which of those poses survive would depend on how rows
+    happen to be batched (trace block size, which other rows are on the boundary) and
+    on the node. Elementwise float32 operations in a fixed order give the same bits
+    for a row however it is batched, on any CPU.
+    """
+    coords = coords.astype(np.float32, copy=False)
+    matrices = matrices.astype(np.float32, copy=False)
+    out = coords[None, :, 0, None] * matrices[:, None, 0, :]
+    out += coords[None, :, 1, None] * matrices[:, None, 1, :]
+    out += coords[None, :, 2, None] * matrices[:, None, 2, :]
+    return out
+
+
+def _sum_of_squares_fixed_order(values: np.ndarray) -> np.ndarray:
+    """Per-row sum of squares of an (n, natoms, 3) array, in a fixed operation order."""
+    squares = values * values
+    per_atom = squares[:, :, 0] + squares[:, :, 1]
+    per_atom += squares[:, :, 2]
+    total = per_atom[:, 0].copy()
+    for atom in range(1, per_atom.shape[1]):
+        total += per_atom[:, atom]
+    return total
 
 
 def _emit_source_hits(
@@ -1204,7 +1248,6 @@ def _emit_source_hits(
     """
     target_conformer = frame.target_conformer
     coords_t = frame.coords_t
-    centered_t = frame.centered_t
     natoms = frame.natoms
     total_overlap_sd = frame.total_overlap_sd
     rot_qq = frame.rot_qq
@@ -1237,33 +1280,17 @@ def _emit_source_hits(
     ).astype(np.float32, copy=False)
     remaining2 = total_overlap_sd - grid_discretization_sd
 
+    # Drop a rotamer pair only when even its best grid translation clearly fails.
+    # Pairs within the trace tolerance of failing are kept: the translation stage
+    # then decides each of their poses, by the exact boundary check where it is
+    # close (see _rotate_fixed_order for why that check must be order-fixed).
     rot_boundary_rmsd = np.sqrt(np.maximum(remaining2, 0.0) / natoms)
     rot_boundary_tolerance = _rmsd_tolerance_to_sd_tolerance(
         natoms,
         rot_boundary_rmsd,
         TRACE_RMSD_BOUNDARY_TOLERANCE,
     )
-    rot_boundary = (
-        np.abs(rc_exp - remaining2) <= rot_boundary_tolerance
-    )
-    if np.any(rot_boundary):
-        boundary_rows = np.nonzero(rot_boundary)[0]
-        source_centered = np.einsum(
-            "aj,njk->nak",
-            cache.centered,
-            cache.rotamer_matrices[pp_rows_exp[boundary_rows]],
-            optimize=True,
-        )
-        target_centered = np.einsum(
-            "aj,njk->nak",
-            centered_t,
-            rot_qq[qq_cols_exp[boundary_rows]],
-            optimize=True,
-        )
-        dif = source_centered - target_centered
-        rc_exp[boundary_rows] = np.einsum("nij,nij->n", dif, dif)
-
-    keep_rot = np.nonzero(rc_exp < remaining2)[0]
+    keep_rot = np.nonzero(rc_exp < remaining2 + rot_boundary_tolerance)[0]
     if keep_rot.size == 0:
         return
 
@@ -1329,39 +1356,25 @@ def _emit_source_hits(
         if np.any(boundary):
             boundary_rows, boundary_offsets = np.nonzero(boundary)
             exact_rows = local_rows[boundary_rows]
-            source_pose = np.einsum(
-                "aj,njk->nak",
+            source_pose = _rotate_fixed_order(
                 cache.coords,
                 cache.rotamer_matrices[kept_pp_rows[exact_rows]],
-                optimize=True,
             )
-            target_pose = np.einsum(
-                "aj,njk->nak",
+            target_pose = _rotate_fixed_order(
                 coords_t,
                 rot_qq[kept_qq_cols[exact_rows]],
-                optimize=True,
             )
-            source_world = (
-                kept_instance_translations[exact_rows].astype(
-                    np.float32
-                )
-                * GRID_SPACING
-            )
-            target_world = (
+            # Subtract the two grid translations as integers first. In world
+            # coordinates (up to ~130 A) float32 would lose ~1e-5 A to cancellation,
+            # as much as the width of the boundary zone itself.
+            grid_shift = (
                 kept_best_grid[exact_rows]
-                + translation_offsets[boundary_offsets].astype(
-                    np.int32
-                )
-            ).astype(np.float32) * GRID_SPACING
-            dif = (
-                target_pose
-                + target_world[:, None, :]
-                - source_pose
-                - source_world[:, None, :]
+                + translation_offsets[boundary_offsets].astype(np.int32)
+                - kept_instance_translations[exact_rows].astype(np.int32)
             )
-            boundary_rmsd = np.sqrt(
-                np.einsum("nij,nij->n", dif, dif) / natoms
-            )
+            shift = grid_shift.astype(np.float32) * np.float32(GRID_SPACING)
+            dif = (target_pose - source_pose) + shift[:, None, :]
+            boundary_rmsd = np.sqrt(_sum_of_squares_fixed_order(dif) / natoms)
             keep[boundary] = False
             keep[boundary_rows, boundary_offsets] = (
                 boundary_rmsd < ov_rmsd
@@ -1446,6 +1459,7 @@ def _pooled_trace_grow(
     )
     buffers = _TraceBuffers(trace_block_bytes)
     total_overlap_sd = None
+    prefilter_sd = None
     poses_reported = 0
     try:
         for target_conformer in target_conformers:
@@ -1458,6 +1472,15 @@ def _pooled_trace_grow(
             natoms = coords_t.shape[0]
             if total_overlap_sd is None:
                 total_overlap_sd = natoms * ov_rmsd * ov_rmsd
+                # The trace SD is float32 with BLAS rounding that varies with the
+                # block shape and the CPU. Pairs within its tolerance of the threshold
+                # go on to the exact (order-fixed) boundary check instead of being
+                # decided here.
+                prefilter_sd = total_overlap_sd + float(
+                    _rmsd_tolerance_to_sd_tolerance(
+                        natoms, ov_rmsd, TRACE_RMSD_BOUNDARY_TOLERANCE
+                    )
+                )
             mean_t0 = coords_t.mean(axis=0).astype(np.float32, copy=False)
             centered_t = (coords_t - mean_t0).astype(np.float32, copy=False)
             target_trace = float(np.einsum("ij,ij->", centered_t, centered_t))
@@ -1523,7 +1546,6 @@ def _pooled_trace_grow(
             frame = _TargetFrame(
                 target_conformer=target_conformer,
                 coords_t=coords_t,
-                centered_t=centered_t,
                 natoms=natoms,
                 total_overlap_sd=total_overlap_sd,
                 rot_qq=rot_qq,
@@ -1536,7 +1558,7 @@ def _pooled_trace_grow(
                 rot_qq_flat_t,
                 batches,
                 np.concatenate(row_offsets),
-                total_overlap_sd,
+                prefilter_sd,
                 buffers,
             ):
                 if pp_rows.size == 0:

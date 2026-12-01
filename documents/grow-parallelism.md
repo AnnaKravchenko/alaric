@@ -1,7 +1,8 @@
 # Grow Parallelism
 
-Status: implemented on 2026-12-01. The trace-block default is provisional until the
-cluster-node benchmark (`grow-node-bench`) reports back.
+Status: implemented on 2026-12-01. The trace-block default (2 MiB) was set from the
+cluster-node benchmark (`grow-node-bench`), which also found the determinism problem
+described below, fixed the same day.
 
 This replaces the earlier findings ("Grow Parallelism: Why It Runs Single-Core"), which
 explained the old `--nprocs 1` default. Sjoerd revoked that default on 2026-12-01.
@@ -54,12 +55,67 @@ Grouping by source conformer does not shrink it: each source conformer feeds a m
   caches convert only the rotamers the pool uses to matrices, instead of all ~20k per
   conformer.
 
-None of these change the result. Outputs, including provenance, are bit-identical to the
-previous code on four real-pool cases: frag7- and frag4-type grows, a 3-process run and a
-`--pose-range` run. The tests in `tests/test_grow_parallel.py` check block sizes, pool vs
-single process, and chunk partitions.
+None of these is meant to change the result. They were bit-identical to the previous
+code on four real-pool cases on the laptop: frag7- and frag4-type grows, a 3-process run
+and a `--pose-range` run. The cluster benchmark then showed that the block size did
+change the result on one node type. See the next section.
 
-## Measurements so far (laptop, frag7-anchor-grown setup, 200-800 target conformers)
+## Determinism near the ovRMSD threshold
+
+On the E5-2680 v4 node, the full frag7-anchor-grown run wrote 33,191,831, 33,191,833 or
+33,191,835 poses depending on `--trace-block-mb`. The count did not depend on the number
+of workers or chunks. Forcing OpenBLAS's Haswell kernel (`OPENBLAS_CORETYPE=Haswell`)
+reproduced this on the laptop. The cause had two parts:
+
+- **The trace SD varies with BLAS.** OpenBLAS results change in the last bits with the
+  matrix shape and the CPU kernel, and the block size changes the shapes. The float32
+  trace SD is off from float64 by up to ~1e-5 A RMSD near the threshold (5,703 pairs,
+  p99 6e-6, max 9.7e-6). That is as wide as the 1e-5 A band in which grow recomputed
+  exactly. So a pose could fall inside the band in one configuration and outside it in
+  another, and be decided by different arithmetic.
+- **The "exact" check was neither exact nor fixed.** It ran through
+  `einsum(optimize=True)`, which also goes through BLAS. It also added the two grid
+  translations in world coordinates (up to ~130 A), where float32 loses ~5e-6 A to
+  cancellation.
+
+The fix, at no measurable speed cost:
+
+- `TRACE_RMSD_BOUNDARY_TOLERANCE = 1e-4` A, 10x the trace error. It contains A11's
+  `BOUNDARY_RECOMPUTE_TOLERANCE = 1e-5`, which stays as Preparic mirrors it (Sjoerd,
+  2026-12-01). The trace prefilter and the rotamer-pair stage now keep pairs within this
+  band instead of deciding them, so every pose that close to the threshold reaches the
+  exact check.
+- The exact check uses order-fixed elementwise float32 (`_rotate_fixed_order`,
+  `_sum_of_squares_fixed_order`). It subtracts the grid translations as integers before
+  scaling.
+
+After the fix, the full run writes the same 33,192,039 poses (fingerprint
+`e85142bdd1d0e175`) with either BLAS kernel and any block size. Compared with the
+previous code, 324 poses dropped out and 537 came in, all within 9e-6 A of ovRMSD. Their
+float64 RMSDs show the new decisions are right to within 2e-7 A, where the old ones were
+off by up to 9e-6 A. `tests/test_grow_parallel.py` perturbs the trace scores by 10x the
+old band and checks that no pose changes. The same test fails with the old band.
+
+## Cluster benchmark (2026-12-01, full frag7-anchor-grown, 1.6e11 rotamer pairs)
+
+| | EPYC 9135, 32 cores | E5-2680 v4, 28 cores |
+|---|---|---|
+| 1 worker, kernel | 438 s (364 M pairs/s) | 1133 s (141 M pairs/s) |
+| all cores, 2 MiB blocks | 14.4 s, 30.4x | 45.6 s, 24.9x |
+| all cores, 1 MiB blocks | 14.7 s | 43.3 s, 26.2x |
+| all cores, 32 MiB blocks | 24.6 s, 17.8x | 71.3 s, 15.9x |
+| 4 chunk jobs x N/4 workers | 14.1 s | 42.3 s |
+| `--cache-size 2e8` vs 5e7 | no gain | no gain |
+| peak PSS, all cores, 2 MiB | 3.5 GB, ~1.5-2.1 GB of it shared fraglib pages | 4.7 GB |
+| peak RSS summed over processes | 15-18 GB | 19 GB |
+
+Scaling is near linear on both nodes once blocks stay in cache, so the default is 2 MiB.
+Chunk jobs and the fork pool perform alike. RSS summed over processes counts the
+shared pages once per worker, about 4x the real use. That only matters on a scheduler
+that enforces memory with RSS sums rather than cgroups. Both nodes here use cgroups:
+memory.peak over the whole benchmark was 5.9 GB.
+
+## Earlier laptop measurements (frag7-anchor-grown setup, 200-800 target conformers)
 
 | | before | after |
 |---|---|---|
@@ -72,7 +128,9 @@ The remaining peak is the cRMSD matrix during the pivot (0.78 GB for AAA).
 
 ## Open
 
-- Tune `DEFAULT_TRACE_BLOCK_MB` and confirm node scaling with the cluster benchmark.
-- The trace prefilter `rc_sd < total_overlap_sd` has no tolerance band. It predates this
-  work. A pair whose trace SD rounds to just above the threshold can be dropped before
-  the exact recheck, even when its exact SD would pass.
+- Results computed before 2026-12-01 can differ from new ones in poses within 1e-5 A of
+  ovRMSD. Before the fix they could also differ between `--pose-range` chunkings and
+  between CPU types.
+- Cross-CPU determinism now rests on elementwise float32 arithmetic and on scipy's
+  rotvec-to-matrix conversion. Only the BLAS kernel difference has been tested
+  (Haswell vs Prescott kernels on one machine), not two different CPUs.

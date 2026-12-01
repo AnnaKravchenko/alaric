@@ -17,11 +17,14 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "alaric"))
 
+import alaric.grow as grow_module  # noqa: E402
 from alaric.grow import (  # noqa: E402
+    GRID_SPACING,
     SourcePool,
     _build_source_caches,
     _build_target_to_sources,
     _precompute_translation_sets,
+    _rotate_fixed_order,
     _sort_source_rows,
     _target_chunk_ids,
     _target_trace_work,
@@ -30,6 +33,7 @@ from alaric.grow import (  # noqa: E402
 )
 from library import LibraryFactory, SegmentedRotamers  # noqa: E402
 from npy_io import find_npy, load_npy  # noqa: E402
+from scipy.spatial.transform import Rotation  # noqa: E402
 from poses import (  # noqa: E402
     PROVENANCE_SUFFIX,
     discover_unorganized,
@@ -231,7 +235,37 @@ def _synthetic_problem():
         )
         for target in range(ntarget)
     }
-    return caches, target_library, target_to_sources, np.arange(ntarget, dtype=np.int64)
+    return SimpleNamespace(
+        caches=caches,
+        target_library=target_library,
+        target_to_sources=target_to_sources,
+        targets=np.arange(ntarget, dtype=np.int64),
+        pool=pool,
+        source_library=source_library,
+    )
+
+
+def _exact_rmsd(problem, pose: np.ndarray) -> float:
+    """float64 RMSD between a written target pose and the source pose it grew from."""
+    conformer, rotamer, tx, ty, tz, source_id = (int(v) for v in pose)
+    row = int(np.flatnonzero(problem.pool.source_ids == source_id)[0])
+    source_conformer = int(problem.pool.conformers[row])
+    source_rotamer = int(problem.pool.rotamers[row])
+
+    def placed(library, conformer, rotamer, grid):
+        matrix = Rotation.from_rotvec(
+            np.asarray(library.get_rotamers(conformer)[rotamer], dtype=np.float64)
+        ).as_matrix()
+        coords = library.coordinates[conformer].astype(np.float64)
+        return coords @ matrix + np.asarray(grid, dtype=np.float64) * GRID_SPACING
+
+    dif = placed(problem.target_library, conformer, rotamer, (tx, ty, tz)) - placed(
+        problem.source_library,
+        source_conformer,
+        source_rotamer,
+        problem.pool.translations[row],
+    )
+    return float(np.sqrt((dif * dif).sum() / len(dif)))
 
 
 def _read_output(out_dir: Path) -> np.ndarray:
@@ -253,14 +287,13 @@ def _read_output(out_dir: Path) -> np.ndarray:
 
 
 def _grow(tmp_path: Path, name: str, problem, targets=None, **options) -> np.ndarray:
-    caches, target_library, target_to_sources, all_targets = problem
     out_dir = tmp_path / name
     total = run_pooled_trace_grow(
-        caches,
-        target_library,
-        target_to_sources,
-        all_targets if targets is None else targets,
-        ov_rmsd=1.0,
+        problem.caches,
+        problem.target_library,
+        problem.target_to_sources,
+        problem.targets if targets is None else targets,
+        ov_rmsd=options.pop("ov_rmsd", 1.0),
         output_dir=out_dir,
         cache_size=options.pop("cache_size", 50_000_000),
         bucket_size=16,
@@ -287,9 +320,11 @@ def test_blocked_kernel_and_fork_pool_write_the_same_poses(tmp_path: Path) -> No
 
 def test_target_chunks_partition_the_output(tmp_path: Path) -> None:
     problem = _synthetic_problem()
-    caches, target_library, target_to_sources, targets = problem
+    targets = problem.targets
     reference = _grow(tmp_path, "whole", problem, nprocs=1)
-    work = _target_trace_work(caches, target_library, target_to_sources, targets, None, None)
+    work = _target_trace_work(
+        problem.caches, problem.target_library, problem.target_to_sources, targets, None, None
+    )
     ids = _target_chunk_ids(work, 3)
     parts = [
         _grow(tmp_path, f"chunk{index}", problem, targets=targets[ids == index], nprocs=1)
@@ -297,3 +332,49 @@ def test_target_chunks_partition_the_output(tmp_path: Path) -> None:
     ]
     combined = np.concatenate(parts)
     np.testing.assert_array_equal(combined[np.lexsort(combined.T[::-1])], reference)
+
+
+def test_rotate_fixed_order_does_not_depend_on_batching() -> None:
+    rng = np.random.default_rng(4)
+    coords = (rng.standard_normal((9, 3)) * 5).astype(np.float32)
+    matrices = Rotation.random(64, random_state=5).as_matrix().astype(np.float32)
+    whole = _rotate_fixed_order(coords, matrices)
+    np.testing.assert_allclose(
+        whole, np.einsum("aj,njk->nak", coords, matrices), rtol=0, atol=1e-5
+    )
+    for picks in (np.array([3]), np.array([63, 0, 7]), np.arange(1, 64, 2)):
+        part = _rotate_fixed_order(coords, matrices[picks])
+        assert np.array_equal(part.view(np.int32), whole[picks].view(np.int32))
+
+
+def test_boundary_decisions_do_not_depend_on_trace_rounding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BLAS rounding of the trace scores differs with block shape and CPU. Perturbing
+    the scores well inside the recompute band must not change a single pose, also for
+    a pose that sits just below the threshold."""
+    problem = _synthetic_problem()
+    reference = _grow(tmp_path, "reference", problem, nprocs=1)
+    rmsds = np.array([_exact_rmsd(problem, pose) for pose in reference])
+    near = int(np.argmin(np.abs(rmsds - 0.9)))
+    ov_rmsd = float(rmsds[near]) + 3e-6  # that pose is 3e-6 A below the threshold
+
+    clean = _grow(tmp_path, "clean", problem, nprocs=1, ov_rmsd=ov_rmsd)
+    assert any(np.array_equal(pose, reference[near]) for pose in clean)
+
+    rng = np.random.default_rng(6)
+    original = grow_module._trace_matmul
+
+    def noisy(left, right, out):
+        original(left, right, out)
+        # up to 4e-4 A^2 on the trace SD: 10x the old 1e-5 A band at this ovRMSD,
+        # a quarter of the current one
+        out += (rng.uniform(-1.0, 1.0, out.shape) * 2e-4).astype(np.float32)
+
+    monkeypatch.setattr(grow_module, "_trace_matmul", noisy)
+    for block_mb in (1e-4, 1024):
+        perturbed = _grow(
+            tmp_path, f"noisy-{block_mb}", problem, nprocs=1, ov_rmsd=ov_rmsd,
+            trace_block_mb=block_mb,
+        )
+        np.testing.assert_array_equal(perturbed, clean)

@@ -20,7 +20,9 @@ def test_a11_constants_are_fixed_and_match_grow_recompute_tolerance() -> None:
     assert anchor_constants.L_OV == math.sqrt(3.0)
     assert anchor_constants.L_OV > grow.MAX_OVERLAP_RMSD
     assert anchor_constants.BOUNDARY_RECOMPUTE_TOLERANCE == 1e-5
-    assert grow.TRACE_RMSD_BOUNDARY_TOLERANCE == anchor_constants.BOUNDARY_RECOMPUTE_TOLERANCE
+    # Grow recomputes a wider zone than A11's, because its float32 trace SD has
+    # errors up to ~1e-5 A (see grow.TRACE_RMSD_BOUNDARY_TOLERANCE); it must contain A11's.
+    assert grow.TRACE_RMSD_BOUNDARY_TOLERANCE >= anchor_constants.BOUNDARY_RECOMPUTE_TOLERANCE
     assert anchor_constants.MIN_CELL_FRACTION == 1 / 3
 
 
