@@ -69,6 +69,7 @@ def _prepare_minfor_inputs(pose_dir, protein_pdb, sequence, exclude, work, *, po
     ids) restricts the converted poses; the minfor arrays are then indexed locally.
     """
     _prepare_models(protein_pdb, sequence, exclude, work)
+    print("Energy filter: starting lower-bound prefilter", file=sys.stderr, flush=True)
     _convert_poses(pose_dir, sequence, exclude, work, pose_range=pose_range, pose_indices=pose_indices)
 
 
@@ -208,7 +209,7 @@ class _MinforInvoker:
             label = f"grid {key[1]:g}/{key[2]:g}"
         count = self.nposes if indices is None else len(indices)
         print(f"Energy filter: {label}, {count} undecided poses", file=sys.stderr, flush=True)
-        # minfor reports score/filter progress and errors on stderr, as score.sh does.
+        # minfor reports grid and scoring progress on stderr.
         subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
         white = np.load(white_path, allow_pickle=False)
         grey = np.load(grey_path, allow_pickle=False)
@@ -327,7 +328,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         cascade = json.loads(args.cascade)
-        run_energy_filter(
+        stats = run_energy_filter(
             args.pose_dir,
             args.protein,
             sequence=args.sequence,
@@ -343,6 +344,8 @@ def main(argv: list[str] | None = None) -> int:
             chunk_poses=args.chunk_poses,
             minfor_batch_size=args.minfor_batch_size,
         )
+        print(f"Energy filter: finished, kept {stats['kept_count']} of {stats['input_count']} poses",
+              file=sys.stderr, flush=True)
     except Exception as exc:
         print(f"energy-filter failed: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
