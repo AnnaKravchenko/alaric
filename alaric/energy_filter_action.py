@@ -69,7 +69,6 @@ def _prepare_minfor_inputs(pose_dir, protein_pdb, sequence, exclude, work, *, po
     ids) restricts the converted poses; the minfor arrays are then indexed locally.
     """
     _prepare_models(protein_pdb, sequence, exclude, work)
-    print("Energy filter: starting lower-bound prefilter", file=sys.stderr, flush=True)
     _convert_poses(pose_dir, sequence, exclude, work, pose_range=pose_range, pose_indices=pose_indices)
 
 
@@ -84,6 +83,7 @@ def _prepare_survivors(pose_dir, protein_pdb, sequence, exclude, work, threshold
     """
     import lower_bound
 
+    print("Energy filter: preparing models for the lower-bound prefilter", file=sys.stderr, flush=True)
     _prepare_models(protein_pdb, sequence, exclude, work)
     survivors, stats = lower_bound.prefilter(pose_dir, work, sequence=sequence, exclude=exclude,
                                              threshold=threshold, pose_range=pose_range, nthreads=nprocs)
@@ -209,7 +209,7 @@ class _MinforInvoker:
             label = f"grid {key[1]:g}/{key[2]:g}"
         count = self.nposes if indices is None else len(indices)
         print(f"Energy filter: {label}, {count} undecided poses", file=sys.stderr, flush=True)
-        # minfor reports grid and scoring progress on stderr.
+        # minfor reports scoring progress and errors on stderr.
         subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
         white = np.load(white_path, allow_pickle=False)
         grey = np.load(grey_path, allow_pickle=False)

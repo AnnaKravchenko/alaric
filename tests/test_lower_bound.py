@@ -194,7 +194,7 @@ def _write_pool(tmp_path, rng):
     return pool, sizes
 
 
-def test_prefilter_over_a_pose_dir(system, tmp_path, monkeypatch):
+def test_prefilter_over_a_pose_dir(system, tmp_path, monkeypatch, capsys):
     import convert_poses
     from poses import PoseReader
 
@@ -232,6 +232,16 @@ def test_prefilter_over_a_pose_dir(system, tmp_path, monkeypatch):
     assert np.all(exact[dropped] > threshold + lb.MARGIN)
     assert np.all(np.isin(np.flatnonzero(exact <= threshold), full.astype(np.int64)))
     assert len(full) < total
+
+    monkeypatch.setattr(lb, "PREFILTER_BATCH_SIZE", 1_000)
+    monkeypatch.setattr(lb, "PREFILTER_REPORT_INTERVAL", 0)
+    batched, stats_batched = lb.prefilter(pool, work, sequence="AA", exclude=[], threshold=threshold,
+                                         nthreads=4, attract_par_npz=PAR)
+    np.testing.assert_array_equal(batched, full)
+    assert stats_batched == stats
+    progress = capsys.readouterr().err
+    assert f"lower bound processed 1,000/{total:,} poses" in progress
+    assert f"lower bound processed {total:,}/{total:,} poses (100.0%)" in progress
 
     split, stats_split = lb.prefilter(pool, work, sequence="AA", exclude=[], threshold=threshold, nthreads=1,
                                       attract_par_npz=PAR, max_grid_bytes=1)

@@ -46,6 +46,8 @@ BLOCK_CELLS = 4
 MARGIN = 0.05             # covers grid-scorer and float32 differences against the exact energy
 MAX_GRID_BYTES = 2 << 30  # one grid per group of pose files that fits in this
 ORDER_SAMPLE = 1 << 16    # poses used to choose the bead lookup order
+PREFILTER_BATCH_SIZE = 64_000_000  # bound the work between progress checks
+PREFILTER_REPORT_INTERVAL = 10.0  # seconds between updates within a pose file
 DUMMY_TYPE = 99
 _MAX_TYPES = 16
 _MAX_BEADS = 32
@@ -353,14 +355,22 @@ def prefilter(pose_dir, work, *, sequence: str, exclude: list[str], threshold: f
 
     library = _load_library(sequence, exclude)
     survivors, lookups, cells, order = [], 0, 0, None
+    print(f"Energy filter: preparing lower-bound grids for {count:,} poses",
+          file=sys.stderr, flush=True)
     groups = _groups(files, rmax, len(grid_types), max_grid_bytes)
     t_build = t_filter = 0.0
-    for group_files, voxels in groups:
+    processed = 0
+    for group_index, (group_files, voxels) in enumerate(groups, 1):
+        label = f"lower-bound grid {group_index}/{len(groups)}"
+        print(f"Energy filter: building {label}", file=sys.stderr, flush=True)
         tb = time.perf_counter()
         grid = Grid(voxels, rmax, rxyz, params, nthreads=nthreads)
         t_build += time.perf_counter() - tb
         cells += grid.cells
         tf = time.perf_counter()
+        print(f"Energy filter: built {label} ({grid.cells:,} cells), scanning poses",
+              file=sys.stderr, flush=True)
+        last_report = tf
         with ThreadPoolExecutor(1) as reader:
             pending = reader.submit(read_arc_file, group_files[0][0])
             filt = None
@@ -377,12 +387,21 @@ def prefilter(pose_dir, work, *, sequence: str, exclude: list[str], threshold: f
                         probe.close()
                         order = bead_order(hits, grid.floor[slots], limit)
                     filt = Filter(grid, ligand, slots, library, limit=limit, order=order)
-                mask, nlook, nerr, first_err = filt.run(M, O, bucket, P, nthreads=nthreads)
-                if nerr:
-                    raise RuntimeError(f"lower bound: {nerr} invalid pose(s) in {path.name}, "
-                                       f"first at row {first + first_err}")
-                lookups += nlook
-                survivors.append(np.flatnonzero(mask).astype(np.uint64) + np.uint64(start + first))
+                for batch_start in range(0, len(P), PREFILTER_BATCH_SIZE):
+                    batch = P[batch_start:batch_start + PREFILTER_BATCH_SIZE]
+                    mask, nlook, nerr, first_err = filt.run(M, O, bucket, batch, nthreads=nthreads)
+                    if nerr:
+                        raise RuntimeError(f"lower bound: {nerr} invalid pose(s) in a batch of {path.name}, "
+                                           f"first at row {first + batch_start + first_err}")
+                    lookups += nlook
+                    survivors.append(np.flatnonzero(mask).astype(np.uint64)
+                                     + np.uint64(start + first + batch_start))
+                    processed += len(batch)
+                    now = time.perf_counter()
+                    if batch_start + len(batch) == len(P) or now - last_report >= PREFILTER_REPORT_INTERVAL:
+                        print(f"Energy filter: lower bound processed {processed:,}/{count:,} poses "
+                              f"({processed / count:.1%}) in {path.name}", file=sys.stderr, flush=True)
+                        last_report = now
             filt.close()
         grid.close()
         t_filter += time.perf_counter() - tf
