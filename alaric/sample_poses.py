@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Copy a random percentage of the poses of an organized pose directory.
 
+    alaric-sample-poses INPUT_DIR OUTPUT_DIR -p PERCENTAGE [--seed N] [--nprocs N] [--force]
+
 Every input file ``poses-<i>.arc[.zst]`` becomes ``poses-<i>.arc.zst`` (plus its
 ``poses-<i>.arc.CHECKSUM`` sidecar) holding the selected rows in their original order, so
 an organized file stays organized. Offsets that lose all their poses are dropped and the
@@ -37,6 +39,7 @@ import argparse
 import hashlib
 import math
 import multiprocessing as mp
+import os
 from fractions import Fraction
 from pathlib import Path
 import shutil
@@ -112,6 +115,13 @@ def select_block(
 # -- one file ---------------------------------------------------------------
 
 
+def _current_umask() -> int:
+    # os.umask can only be read by setting it; the workers are single-threaded processes.
+    mask = os.umask(0)
+    os.umask(mask)
+    return mask
+
+
 class _FrameWriter:
     """Write ``.arc.zst`` frame by frame while hashing the uncompressed bytes.
 
@@ -146,7 +156,7 @@ class _FrameWriter:
             self._buffer.clear()
 
 
-def subsample_file(
+def sample_file(
     path: Path,
     out_dir: Path,
     *,
@@ -155,7 +165,7 @@ def subsample_file(
     seed: int,
     block: int = BLOCK,
 ) -> tuple[int, int, int]:
-    """Subsample one organized file; returns ``(file_index, n_in, n_out)``.
+    """Sample one organized file; returns ``(file_index, n_in, n_out)``.
 
     Nothing is written (and ``n_out`` is 0) when the sample is empty.
     """
@@ -219,6 +229,10 @@ def subsample_file(
                 )
                 writer.write(piece)
             writer.finish()
+        # NamedTemporaryFile creates the file 0600, which would survive the rename and
+        # (on an ACL directory) also zero the ACL mask, so nobody else could read the
+        # result. Give it the mode a plain open() would have had.
+        os.chmod(tmp_path, 0o666 & ~_current_umask())
         tmp_path.replace(dest)
     finally:
         if tmp_path.exists():
@@ -233,7 +247,7 @@ def subsample_file(
 def _run_task(task: tuple[Path, int]) -> tuple[int, int, int]:
     path, file_index = task
     state = _WORKER_STATE
-    return subsample_file(
+    return sample_file(
         path,
         state["out_dir"],
         file_index=file_index,
@@ -267,7 +281,7 @@ def _prepare_output_dir(out_dir: Path, *, force: bool) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
 
-def subsample_pose_dir(
+def sample_pose_dir(
     in_dir: Path,
     out_dir: Path,
     fraction: Fraction,
@@ -276,7 +290,7 @@ def subsample_pose_dir(
     nprocs: int = 1,
     block: int = BLOCK,
 ) -> dict:
-    """Subsample every file of ``in_dir`` into the (existing, empty) ``out_dir``."""
+    """Sample every file of ``in_dir`` into the (existing, empty) ``out_dir``."""
     paths = discover_organized(in_dir)
     if not paths:
         raise FileNotFoundError(f"No organized poses-*.arc files found in {in_dir}")
@@ -316,7 +330,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("input_dir", help="Source organized pose directory")
     parser.add_argument("output_dir", help="Output pose directory")
     parser.add_argument(
-        "percentage",
+        "-p",
+        "--percentage",
+        required=True,
         type=parse_percentage,
         metavar="PERCENTAGE",
         help="Percentage of poses to keep, 0 < p <= 100. Each file keeps exactly "
@@ -369,7 +385,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
-    stats = subsample_pose_dir(
+    stats = sample_pose_dir(
         in_dir,
         out_dir,
         args.percentage,

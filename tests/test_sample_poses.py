@@ -1,9 +1,8 @@
-"""Tests for alaric/subsample-poses.py."""
+"""Tests for alaric-sample-poses (alaric/sample_poses.py)."""
 
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 from fractions import Fraction
 from pathlib import Path
 import sys
@@ -24,12 +23,7 @@ from poses import (  # noqa: E402
     write_arc_file,
 )
 
-_spec = importlib.util.spec_from_file_location(
-    "subsample_poses", _CODE_DIR / "subsample-poses.py"
-)
-sp = importlib.util.module_from_spec(_spec)
-sys.modules["subsample_poses"] = sp  # the fork pool pickles functions by module name
-_spec.loader.exec_module(sp)
+import sample_poses as sp  # noqa: E402
 
 BUCKET = 16
 ID_BASE = 1000  # row id = conformer * ID_BASE + rotamer; unique within a file
@@ -95,7 +89,7 @@ def decode(path: Path) -> np.ndarray:
 
 
 def run(in_dir, out_dir, percentage, *extra) -> int:
-    return sp.main([str(in_dir), str(out_dir), str(percentage), *map(str, extra)])
+    return sp.main([str(in_dir), str(out_dir), "-p", str(percentage), *map(str, extra)])
 
 
 def expected_count(p: str, n: int) -> int:
@@ -318,6 +312,21 @@ def test_force_and_nonempty_output(pool, tmp_path):
     assert (in_dir / "poses-0.arc").exists()
 
 
+def test_output_files_get_the_umask_mode(pool, tmp_path):
+    # The temp file is created 0600; the result must not stay owner-only.
+    import os
+
+    in_dir, _sizes = pool
+    out_dir = tmp_path / "out"
+    old = os.umask(0o022)
+    try:
+        assert run(in_dir, out_dir, 50, "--nprocs", 1) == 0
+    finally:
+        os.umask(old)
+    for path in out_dir.glob("poses-*.arc.zst"):
+        assert path.stat().st_mode & 0o777 == 0o644, path
+
+
 def test_no_input_files_is_an_error(tmp_path, capsys):
     (tmp_path / "empty").mkdir()
     assert run(tmp_path / "empty", tmp_path / "out", 50) == 1
@@ -344,7 +353,7 @@ def test_block_boundaries_with_small_blocks(tmp_path, block):
     out_b.mkdir()
     fraction = Fraction("12.5") / 100
     for out_dir, nprocs in ((out_a, 1), (out_b, 2)):
-        stats = sp.subsample_pose_dir(
+        stats = sp.sample_pose_dir(
             in_dir, out_dir, fraction, seed=2, nprocs=nprocs, block=block
         )
         assert stats["poses_out"] == sum(
