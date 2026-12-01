@@ -8,8 +8,9 @@ import time
 from typing import Sequence
 
 # Same rationale as grow.py: the trace kernel is built from many tiny k=9 matrix
-# products, where multi-threaded BLAS costs more than it gains. Use --nprocs for
-# parallelism unless the caller explicitly overrides these.
+# products, where multi-threaded BLAS costs more than it gains. Parallelism comes from
+# the --nprocs fork pool (default: the CPU allocation) unless the caller explicitly
+# overrides these.
 for _thread_var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
     os.environ.setdefault(_thread_var, "1")
 
@@ -27,6 +28,7 @@ from grow import (
     run_pooled_trace_grow,
 )
 from library import config
+from nprocs import default_nprocs
 from parse_pdb import parse_pdb
 from poses import discover_organized
 from reference import Reference
@@ -142,11 +144,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--nprocs",
         type=int,
-        default=1,
+        default=None,
         metavar="N",
         help=(
-            "Number of parallel worker processes. They claim conformers one at a "
-            "time and write to the same output directory (default: 1)."
+            "Number of parallel worker processes. They share the fragment library "
+            "and claim conformers one at a time, largest first, writing to the same "
+            "output directory (default: the CPU allocation, e.g. "
+            "SLURM_CPUS_PER_TASK; see nprocs.py)."
         ),
     )
     conformer_group = parser.add_mutually_exclusive_group()
@@ -278,7 +282,8 @@ def _run(args: argparse.Namespace) -> int:
         raise ValueError("--cache-size must be positive")
     if args.bucket_size < 1 or args.bucket_size > 65535:
         raise ValueError("--bucket-size must be in 1..65535")
-    if args.nprocs <= 0:
+    nprocs = default_nprocs() if args.nprocs is None else int(args.nprocs)
+    if nprocs <= 0:
         raise ValueError("--nprocs must be positive")
 
     output_dir = Path(args.output)
@@ -340,7 +345,11 @@ def _run(args: argparse.Namespace) -> int:
         }
         target_conformers = np.asarray(selected_conformers, dtype=np.int64)
 
-        print("[4/5] Running pooled trace fit...", file=sys.stderr)
+        print(
+            f"[4/5] Running pooled trace fit ({nprocs} process"
+            f"{'' if nprocs == 1 else 'es'})...",
+            file=sys.stderr,
+        )
         total_poses = run_pooled_trace_grow(
             source_caches,
             library,
@@ -351,7 +360,7 @@ def _run(args: argparse.Namespace) -> int:
             cache_size=args.cache_size,
             bucket_size=args.bucket_size,
             translation_sets=_precompute_translation_sets(),
-            nprocs=args.nprocs,
+            nprocs=nprocs,
             # anchor-refe is a source pool: its poses have no originating pose.
             emit_provenance=False,
             progress_desc="Reference trace fit",

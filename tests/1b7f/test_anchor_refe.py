@@ -156,7 +156,14 @@ def test_anchor_refe_matches_brute_force_and_is_parallel_deterministic(
         fragment=fragment,
         nucleotide="second",
         ov_rmsd=ov_rmsd,
-        extra=["--conformer-range", str(first_conformer), str(last_conformer)],
+        extra=[
+            "--conformer-range",
+            str(first_conformer),
+            str(last_conformer),
+            # --nprocs defaults to the CPU allocation; this run is the serial reference.
+            "--nprocs",
+            "1",
+        ],
     )
     parallel = _run_anchor_refe(
         tmp_path / "parallel",

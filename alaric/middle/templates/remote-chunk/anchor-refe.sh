@@ -17,8 +17,8 @@ PY
 read FIRST LAST < <(chunk_range "$TOTAL" "$IDX" "$NCHUNKS")
 # Non-load-bearing tuning knobs (uncomment to override; they never change the result):
 anchor_refe_opts=(
-#  --nprocs 8
-#  --cache-size 100000000
+#  --nprocs 8              # default: the CPU allocation (SLURM_CPUS_PER_TASK)
+#  --cache-size 100000000  # pose cache, in total over the --nprocs workers
 )
 {{ python }} {{ alaric_dir }}/anchor_refe.py \
   --reference {{ reference_path }} \

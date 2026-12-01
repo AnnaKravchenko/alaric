@@ -33,7 +33,8 @@ Grouping by source conformer does not shrink it: each source conformer feeds a m
   workers and separate chunk jobs alike), and the kernel can reclaim them. The
   non-mmap path, used by other actions, now copies the two files into one preallocated
   array instead of concatenating, which halves its peak.
-- **Fork pool (`--nprocs`).** It defaults to the CPU allocation (`default_nprocs()`).
+- **Fork pool (`--nprocs`).** It defaults to the CPU allocation (`default_nprocs()`), in
+  grow and in anchor-refe, which shares the kernel.
   Workers inherit everything loaded before the fork. They claim target conformers one at
   a time from a shared queue ordered by decreasing estimated work, so the pool stays
   balanced to the end. Each worker gets `--cache-size / nprocs` of the pose cache, so
@@ -72,8 +73,6 @@ The remaining peak is the cRMSD matrix during the pivot (0.78 GB for AAA).
 ## Open
 
 - Tune `DEFAULT_TRACE_BLOCK_MB` and confirm node scaling with the cluster benchmark.
-- anchor-refe shares the kernel and the memory-mapped library, but its `--nprocs` still
-  defaults to 1.
 - The trace prefilter `rc_sd < total_overlap_sd` has no tolerance band. It predates this
   work. A pair whose trace SD rounds to just above the threshold can be dropped before
   the exact recheck, even when its exact SD would pass.
